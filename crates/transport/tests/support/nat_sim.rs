@@ -1,5 +1,6 @@
 //! 确定性环回 NAT 模拟器：只替换出站路由，全部收包仍走真实 UDP 套接字。
 //! 支持 EIM/Cone 过滤、ADM/APDM 随机与可预测步长分配，以及公网别名跨 IP 场景。
+//! macOS 默认只分配 127.0.0.1，出口套接字统一绑定该环回地址并用保留端口带隔离各网关。
 //!
 //! @author kongweiguang
 
@@ -16,9 +17,9 @@ use std::{
 use tokio::net::UdpSocket;
 
 const PORT_MIN: u32 = 1024;
-const PORT_RANGE: u32 = 64_512;
-
-static NEXT_SUBNET: AtomicU64 = AtomicU64::new(40);
+/// 与系统临时端口带（Linux 32768+、Windows/macOS 49152+）隔离的上限。
+const PORT_MAX: u32 = 32_767;
+const PORT_RANGE: u32 = PORT_MAX - PORT_MIN + 1;
 
 /// 模拟器 NAT 类型；端口序列与过滤规则分离建模。
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +79,8 @@ struct State {
     seed: u64,
 }
 
-/// 单侧 NAT 网关：客户端套接字绑定 127.0.0.1，出口套接字绑定专属 127/8 公网 IP。
+/// 单侧 NAT 网关：客户端与出口套接字均绑定 127.0.0.1，以非临时端口区分映射。
+/// 跨 IP 场景仅通过 Alias 的通告地址表达，不依赖 macOS 默认不存在的 127/8 子地址。
 pub struct Gateway {
     kind: NatKind,
     public_ip: Ipv4Addr,
@@ -86,17 +88,6 @@ pub struct Gateway {
     state: Mutex<State>,
     sent: AtomicU64,
     delivered: AtomicU64,
-}
-
-/// 生成当前测试独占的 127/8 子网，避免并行测试的固定端口互相干扰。
-fn next_public_pair() -> (Ipv4Addr, Ipv4Addr) {
-    let pair = NEXT_SUBNET.fetch_add(1, Ordering::Relaxed);
-    let subnet = 40 + (pair % 180) as u8;
-    let third = 20 + (pair / 180) as u8;
-    (
-        Ipv4Addr::new(127, third, subnet, 1),
-        Ipv4Addr::new(127, third, subnet, 2),
-    )
 }
 
 /// 有界抖动模式，保持在步长单调区间内，避免相邻映射端口相等。
@@ -140,7 +131,7 @@ fn candidate_port(kind: NatKind, seed: u64, index: usize, attempt: u32) -> u16 {
         } => {
             let nominal =
                 i32::from(base) + stride * index as i32 + stride_jitter(index, stride, jitter);
-            nominal.clamp(PORT_MIN as i32, 65_535) as u16
+            nominal.clamp(PORT_MIN as i32, PORT_MAX as i32) as u16
         }
         _ => random_port(seed, index, attempt),
     }
@@ -148,16 +139,12 @@ fn candidate_port(kind: NatKind, seed: u64, index: usize, attempt: u32) -> u16 {
 
 impl Gateway {
     /// 构造一侧网关并绑定对外通告的 slot 0 端口；客户端后续自行绑定 127.0.0.1。
+    /// 出口端口严格落在保留的非临时端口带，避免与系统临时端口或测试客户端端口冲突。
     pub async fn new(kind: NatKind, seed: u64) -> Self {
-        let (left, right) = next_public_pair();
-        let public_ip = if seed & 1 == 0 { left } else { right };
+        let public_ip = Ipv4Addr::LOCALHOST;
+        // Alias 使用文档保留公网地址作为通告地址，与 127.0.0.1 出口形成真实跨 IP 差异。
         let advertised_ip = if matches!(kind, NatKind::Alias) {
-            Ipv4Addr::new(
-                public_ip.octets()[0],
-                public_ip.octets()[1],
-                public_ip.octets()[2],
-                public_ip.octets()[3].wrapping_add(80),
-            )
+            Ipv4Addr::new(203, 0, 113, (seed % 253 + 1) as u8)
         } else {
             public_ip
         };

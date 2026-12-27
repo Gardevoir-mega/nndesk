@@ -120,6 +120,19 @@ async fn virtual_clipboard_origin_and_sequence_suppress_bidir_ping_pong_while_ke
     );
 }
 
+/// 校验 macOS 粘贴板类型名是否符合 AppKit 的 UTI 语法约束：
+/// 非空、仅含 ASCII 字母数字与 `.-`、至少包含一个 `.` 且不出现空段；
+/// 非合法 UTI 会被新版 AppKit 拒绝写入并在并发日志路径触发崩溃。
+fn is_valid_mac_pasteboard_uti_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
+        && value.contains('.')
+        && !value.contains("..")
+}
+
 #[test]
 fn mac_pasteboard_promise_cache_declares_transient_caches_repeat_paste_and_cleans_stage_on_exit() {
     let dir = tempdir().expect("tempdir");
@@ -130,6 +143,12 @@ fn mac_pasteboard_promise_cache_declares_transient_caches_repeat_paste_and_clean
     assert!(declared.contains(&MAC_PASTEBOARD_FILE_URL_UTI));
     assert!(declared.contains(&MAC_PASTEBOARD_TRANSIENT_UTI));
     assert!(declared.contains(&MAC_PASTEBOARD_ORIGIN_UTI));
+    assert!(
+        declared
+            .iter()
+            .all(|pasteboard_type| is_valid_mac_pasteboard_uti_name(pasteboard_type)),
+        "macOS NSPasteboard 声明的类型必须均为合法 UTI，避免 AppKit 拒绝写入及并发告警路径崩溃：{declared:?}"
+    );
 
     cache.record_own_change_count(77);
     assert!(cache.should_suppress_change_count(77));

@@ -8,7 +8,10 @@ mod nat_sim;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -33,10 +36,27 @@ use nndesk_transport::{
 use tokio::{net::UdpSocket, time::timeout};
 use tokio_util::sync::CancellationToken;
 
+/// 模拟网关共用 127.0.0.1 与固定步长端口，测试间必须串行避免抢占同一端口。
+static NAT_SIM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 测试客户端端口带：与模拟器出口端口带（1024..32767）完全不重叠。
+const CLIENT_PORT_MIN: u16 = 40_000;
+const CLIENT_PORT_MAX: u16 = 49_000;
+const CLIENT_PORT_SPAN: u32 = (CLIENT_PORT_MAX - CLIENT_PORT_MIN + 1) as u32;
+static NEXT_CLIENT_PORT: AtomicU32 = AtomicU32::new(CLIENT_PORT_MIN as u32);
+
+/// 绑定测试客户端；显式轮转保留端口带并在冲突时重试，避免占用模拟器出口端口。
 async fn client_socket() -> UdpSocket {
-    bind_resilient_udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap()
+    for _ in 0..CLIENT_PORT_SPAN {
+        let slot = NEXT_CLIENT_PORT.fetch_add(1, Ordering::Relaxed);
+        let port = CLIENT_PORT_MIN + (slot % CLIENT_PORT_SPAN) as u16;
+        if let Ok(socket) =
+            bind_resilient_udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
+        {
+            return socket;
+        }
+    }
+    panic!("测试客户端端口带 40000..=49000 已无可绑定端口");
 }
 
 fn identities() -> (EphemeralSidecarIdentity, EphemeralSidecarIdentity) {
@@ -162,6 +182,7 @@ async fn run_punch(
 /// Cone-to-Cone 走直接候选快速优先级（<1.5s），并通过真实侧车 QUIC 往返。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cone_to_cone_is_fast_and_completes_quic_handshake() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     let left = Arc::new(Gateway::new(NatKind::Full, 1).await);
     let right = Arc::new(Gateway::new(NatKind::Full, 2).await);
     let ids = identities();
@@ -257,8 +278,10 @@ fn stun_profile_separates_mapping_from_filtering_and_detects_jittered_strides() 
 /// EIM ↔ 可预测 APDM：真实串联网关 + 预测窗口 + QUIC 往返，覆盖 +2/+16 与 ±1/±2 抖动。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn predictable_apdm_strides_succeed_against_stable_eim() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     for (case, stride, jitter) in [(0_u64, 2_i32, 1_u16), (1, 16, 2)] {
-        let base = 40_000_u16 + case as u16 * 1000;
+        // 模拟器出口端口限定在 1024..32767，固定步长基址需为 64 步预测窗口留足跨度。
+        let base = 12_000_u16 + case as u16 * 1000;
         let left = Arc::new(Gateway::new(NatKind::Full, 100 + case).await);
         let right = Arc::new(
             Gateway::new(
@@ -378,6 +401,7 @@ async fn futures_len(count: usize) -> Vec<UdpSocket> {
 /// 认证的新来源可跨 IP 修复映射；错误 MAC 与未经挑战验证的源绝不被接受。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_peer_reflexive_alias_and_forgery_are_isolated() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     let left = Arc::new(Gateway::new(NatKind::Full, 501).await);
     let right = Arc::new(Gateway::new(NatKind::Alias, 500).await);
     let ids = identities();
@@ -458,6 +482,7 @@ fn random_mapping_ports(seed: u64, count: usize) -> Vec<u16> {
 /// 真实双端 NAT 模拟：随机 APDM 困难端 + 稳定 EIM 的有界生日策略可打洞并完成 QUIC 往返。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asymmetric_birthday_engine_succeeds_on_collision_seed() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     let left = Arc::new(Gateway::new(NatKind::Full, 700).await);
     let right = Arc::new(Gateway::new(NatKind::ApdmRandom, 701).await);
     let right_ports: Vec<u16> = (1..=64).map(|index| right.planned_port(index)).collect();
@@ -556,6 +581,7 @@ async fn bind_many(count: usize) -> Vec<UdpSocket> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restricted_cone_filters_complete_direct_punch() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     for (case, kinds) in [
         (NatKind::AddressRestricted, NatKind::AddressRestricted),
         (NatKind::PortRestricted, NatKind::PortRestricted),
@@ -670,10 +696,11 @@ fn punch_defaults_disable_unconditional_prewarm_and_bound_rate() {
 /// NAT 顺手分配，使后续所有预测端口与对端预测整体错位，双方即使步长估计完美也会全部落空。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dual_predictable_apdm_converges_with_equal_and_unequal_strides() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     for (case, stride_a, stride_b) in [(0_u64, 8_i32, 8_i32), (1, 8, 16)] {
-        // 基址必须落在 Windows 临时端口（49152–65535）之外，否则模拟出口套接字可能与系统套接字冲突。
-        let base_a = 40_000_u16 + case as u16 * 1_000;
-        let base_b = 44_000_u16 + case as u16 * 1_000;
+        // 两侧固定步长基址必须互不重叠，并在模拟器非临时端口带 1024..32767 内留足预测跨度。
+        let base_a = 12_000_u16 + case as u16 * 1_000;
+        let base_b = 16_000_u16 + case as u16 * 1_000;
         let left = Arc::new(
             Gateway::new(
                 NatKind::ApdmStride {
@@ -803,6 +830,7 @@ fn stride_profile(gateway: &Gateway, stride: i32) -> NatProfile {
 /// （pre-release 审计 P1-06）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nomination_pong_loss_still_converges_on_both_peers() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     let left = Arc::new(Gateway::new(NatKind::Full, 910).await);
     let right = Arc::new(Gateway::new(NatKind::Full, 911).await);
     let ids = identities();
