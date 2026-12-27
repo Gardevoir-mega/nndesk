@@ -292,6 +292,15 @@ jobs:
             -ExpectedVersion $env:RELEASE_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Import macOS signing certificate into temporary keychain
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          MACOS_SIGNING_CERT_CN: ${{ vars.MACOS_SIGNING_CERT_CN }}
+        run: bash scripts/prepare-macos-signing-keychain.sh
+
       - name: Package and smoke-test macOS DMG and updater archive
         if: runner.os == 'macOS'
         shell: bash
@@ -345,6 +354,18 @@ jobs:
           name: release-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+      - name: Remove temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${MACOS_SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$MACOS_SIGNING_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          if [[ -n "${MACOS_SIGNING_KEYCHAIN_DIR:-}" ]]; then
+            rm -rf "$MACOS_SIGNING_KEYCHAIN_DIR"
+          fi
 
   publish:
     name: Publish GitHub Release
