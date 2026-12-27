@@ -66,7 +66,7 @@ gh secret set MACOS_SIGNING_P12_PASSWORD < macos-signing/p12-password.txt
 3. 调用 `scripts/smoke-macos-dmg.sh` 在 DMG 与更新归档两条路径上重复校验签名与结构；
 4. 无论成功失败，最后清理临时 keychain。
 
-正式发布需先将包含改动和 Secrets 配置的分支打上版本 tag；release workflow 会 checkout 该 tag 执行打包。旧 tag 不会包含这份 workflow 改动。
+正式发布需先将包含改动和 Secrets 配置的分支打上版本 tag；release workflow 会 checkout 该 tag 执行打包。若通过 `workflow_dispatch` 以新分支 workflow 重建不含稳定签名脚本的旧 tag，构建步骤会按 checkout 出的脚本能力自动跳过证书导入，沿用该旧 tag 的原始 ad-hoc 打包与 smoke（旧 tag 产物不获得稳定证书身份）；含签名脚本的新 tag 正常走稳定证书。
 
 ## 4. 证书过期与限制
 

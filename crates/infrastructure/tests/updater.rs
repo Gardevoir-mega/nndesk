@@ -1606,7 +1606,8 @@ fn macos_signing_keychain_setup_is_isolated_and_stable() {
     assert!(!script.contains("echo \"$P12_BASE64\""));
 }
 
-/// 静态锁死正式发布 workflow 在 macOS 打包前从 Secrets 导入签名证书、运行打包/smoke 并在结束时清理临时 keychain。
+/// 静态锁死正式发布 workflow 在新 tag 的 macOS 打包前从 Secrets 导入签名证书、运行打包/smoke 并在结束时清理临时 keychain；
+/// 同时锁定 `workflow_dispatch` 重建旧 tag 时按 checkout 脚本能力自动回退其原始 ad-hoc 打包。
 #[test]
 fn macos_release_workflow_uses_signing_secrets_and_cleanup() {
     let workflow = include_str!("../../../.github/workflows/release.yml").replace("\r\n", "\n");
@@ -1619,12 +1620,57 @@ fn macos_release_workflow_uses_signing_secrets_and_cleanup() {
         "Remove temporary macOS signing keychain",
         "if: always() && runner.os == 'macOS'",
         "security delete-keychain",
+        "id: macos_sign",
+        "if: runner.os == 'macOS' && steps.macos_sign.outputs.stable == 'true'",
     ] {
         assert!(
             workflow.contains(required),
             "release.yml missing macOS signing check: {required}"
         );
     }
+
+    let detect_step = workflow
+        .split_once("- name: Detect macOS stable signing support in checked-out tag\n")
+        .expect("stable signing detection step")
+        .1
+        .split_once("\n      - name: ")
+        .map(|(body, _)| body)
+        .expect("detection step boundary");
+    for required in [
+        "if: runner.os == 'macOS'",
+        "id: macos_sign",
+        "[[ -f scripts/prepare-macos-signing-keychain.sh ]]",
+        "grep -q 'MACOS_SIGNING_CERT_SHA1' scripts/package-macos-dmg.sh",
+        "stable=true",
+        "stable=false",
+    ] {
+        assert!(
+            detect_step.contains(required),
+            "macOS signing detection step missing: {required}"
+        );
+    }
+
+    let import_step = workflow
+        .split_once("- name: Import macOS signing certificate into temporary keychain\n")
+        .expect("import step")
+        .1
+        .split_once("\n      - name: ")
+        .map(|(body, _)| body)
+        .expect("import step boundary");
+    assert!(
+        import_step
+            .contains("if: runner.os == 'macOS' && steps.macos_sign.outputs.stable == 'true'")
+    );
+    assert!(
+        workflow.find("id: macos_sign").unwrap() < workflow.find("name: Import macOS").unwrap()
+    );
+
+    let cleanup_step = workflow
+        .split_once("- name: Remove temporary macOS signing keychain\n")
+        .expect("cleanup step")
+        .1;
+    assert!(cleanup_step.contains("if: always() && runner.os == 'macOS'"));
+    assert!(!cleanup_step.contains("steps.macos_sign.outputs.stable"));
 }
 
 /// 静态锁死 macOS 签名证书生成脚本具备稳定签名所需 EKU/KeyUsage，并兼容 macOS `security import` 的 P12 算法。

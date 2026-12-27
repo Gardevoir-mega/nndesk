@@ -156,6 +156,20 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.tag }}
 
+      - name: Detect macOS stable signing support in checked-out tag
+        if: runner.os == 'macOS'
+        id: macos_sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          # workflow_dispatch 用新 workflow 重建旧 tag 时，按 checkout 出的 tag 能力决定签名方式：
+          # 含稳定签名脚本的 tag 用证书，旧 tag 保持其原始 ad-hoc 打包脚本路径。
+          if [[ -f scripts/prepare-macos-signing-keychain.sh ]] && grep -q 'MACOS_SIGNING_CERT_SHA1' scripts/package-macos-dmg.sh; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Linux system and packaging dependencies
         if: runner.os == 'Linux'
         run: |
@@ -293,7 +307,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Import macOS signing certificate into temporary keychain
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.macos_sign.outputs.stable == 'true'
         shell: bash
         env:
           MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
