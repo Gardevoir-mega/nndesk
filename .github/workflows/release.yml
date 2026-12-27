@@ -323,8 +323,13 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target }}
           TARGET_PLATFORM: ${{ matrix.platform }}
           EXPECTED_ARCH: ${{ matrix.arch }}
+          STABLE_SIGN: ${{ steps.macos_sign.outputs.stable }}
         run: |
           set -euo pipefail
+          if [[ "$STABLE_SIGN" == "true" ]]; then
+            # macOS 15 runner 要求临时钥匙串位于用户搜索列表中，否则 codesign 检索不到签名身份（仅作用于一次性 CI runner）
+            security list-keychains -d user -s "$MACOS_SIGNING_KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          fi
           DMG_PATH="dist/nnDesk-v${RELEASE_VERSION}-${TARGET_PLATFORM}.dmg"
           ARCHIVE_PATH="dist/nnDesk-v${RELEASE_VERSION}-${TARGET_PLATFORM}.app.tar.gz"
           bash scripts/package-macos-dmg.sh "$RELEASE_VERSION" dist "$TARGET_TRIPLE"
