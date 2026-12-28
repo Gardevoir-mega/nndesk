@@ -1450,12 +1450,16 @@ fn macos_dmg_packaging_validates_targets_archs_and_signs_inside_out() {
     assert_eq!(
         sign_lines,
         vec![
-            "codesign --force --sign - \"$APP_DIR/Contents/MacOS/nndesk-host\"",
-            "codesign --force --sign - \"$APP_DIR\"",
+            "codesign --force --sign - --timestamp=none \"$APP_DIR/Contents/MacOS/nndesk-host\"",
+            "codesign --force --sign - --timestamp=none \"$APP_DIR\"",
         ],
         "必须按 inside-out 顺序仅签 host 再签 bundle，且签名命令禁止带 --deep 或 -r"
     );
     for sign_cmd in &sign_lines {
+        assert!(
+            sign_cmd.contains("--timestamp=none"),
+            "类型标记签名必须显式禁用时间戳: {sign_cmd}"
+        );
         assert!(!sign_cmd.contains("--deep"));
         assert!(!sign_cmd.contains(" -r ") && !sign_cmd.contains(" -r="));
     }
@@ -1467,7 +1471,7 @@ fn macos_dmg_packaging_validates_targets_archs_and_signs_inside_out() {
         .find("codesign --verify --deep --strict \"$APP_DIR\"")
         .expect("bundle deep strict verify");
     let sign_bundle = code
-        .find("codesign --force --sign - \"$APP_DIR\"")
+        .find("codesign --force --sign - --timestamp=none \"$APP_DIR\"")
         .expect("bundle sign");
     assert!(sign_bundle < verify_host && verify_host < verify_bundle);
 }
@@ -1486,7 +1490,7 @@ fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
 
     for required in [
         "CFBundleIdentifier",
-        "com.kongweiguang.nndesk",
+        "EXPECTED_BUNDLE_ID",
         "LSMinimumSystemVersion",
         "13.0",
         "lipo -archs",
@@ -1495,6 +1499,7 @@ fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
         "codesign --verify --strict \"$app/Contents/MacOS/nndesk-host\"",
         "codesign --verify --deep --strict \"$app\"",
         "--version",
+        "verify_stable_identity",
     ] {
         assert!(
             fn_body.contains(required),
@@ -1502,6 +1507,10 @@ fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
         );
     }
 
+    assert!(
+        script.contains("resources/macos/Info.plist"),
+        "smoke 脚本必须从项目 Info.plist 读取预期 Bundle Identifier"
+    );
     assert!(rest.contains("verify_app_bundle \"$MOUNT/nnDesk.app\""));
     assert!(rest.contains("verify_app_bundle \"$EXTRACT/nnDesk.app\""));
     assert!(script.contains("arm64|x86_64)"));

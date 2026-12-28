@@ -156,6 +156,133 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.tag }}
 
+      - name: Detect macOS stable signing scripts in release tag
+        id: macos_signing
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STABLE="false"
+          if [[ -f scripts/prepare-macos-signing-keychain.sh \
+             && -f scripts/cleanup-macos-signing-keychain.sh \
+             && -f scripts/package-macos-dmg.sh \
+             && -f scripts/smoke-macos-dmg.sh ]] \
+             && grep -q "MACOS_SIGNING_CERT_SHA1" scripts/package-macos-dmg.sh \
+             && grep -q "MACOS_SIGNING_CERT_SHA1" scripts/smoke-macos-dmg.sh; then
+            STABLE="true"
+          fi
+          echo "stable=$STABLE" >> "$GITHUB_OUTPUT"
+          echo "macOS stable signing scripts present: $STABLE"
+
+      - name: Validate macOS signing secrets and P12 Base64
+        if: runner.os == 'macOS' && steps.macos_signing.outputs.stable == 'true'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          MACOS_SIGNING_CERT_CN: ${{ vars.MACOS_SIGNING_CERT_CN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MACOS_SIGNING_P12_BASE64" ]]; then
+            echo "Repository secret MACOS_SIGNING_P12_BASE64 is missing or empty" >&2
+            exit 1
+          fi
+          if [[ -z "$MACOS_SIGNING_P12_PASSWORD" ]]; then
+            echo "Repository secret MACOS_SIGNING_P12_PASSWORD is missing or empty" >&2
+            exit 1
+          fi
+          B64="$(printf '%s' "$MACOS_SIGNING_P12_BASE64" | tr -d '[:space:]')"
+          if [[ -z "$B64" || ! "$B64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || [[ $(( ${#B64} % 4 )) -ne 0 ]]; then
+            echo "MACOS_SIGNING_P12_BASE64 is not valid Base64" >&2
+            exit 1
+          fi
+          P12_CHECK="$(mktemp "${RUNNER_TEMP:-/tmp}/nndesk-p12-check.XXXXXX")"
+          P12_LOG_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/nndesk-p12-logs.XXXXXX")"
+          chmod 600 "$P12_CHECK"
+          chmod 700 "$P12_LOG_DIR"
+          trap 'rm -f "$P12_CHECK"; rm -rf "$P12_LOG_DIR"' EXIT
+          if ! printf '%s' "$B64" | base64 -D > "$P12_CHECK" 2>/dev/null; then
+            if ! printf '%s' "$B64" | base64 -d > "$P12_CHECK" 2>/dev/null; then
+              echo "MACOS_SIGNING_P12_BASE64 failed to decode" >&2
+              exit 1
+            fi
+          fi
+          if [[ ! -s "$P12_CHECK" ]]; then
+            echo "MACOS_SIGNING_P12_BASE64 decoded to an empty file" >&2
+            exit 1
+          fi
+
+          # 默认优先系统 /usr/bin/openssl（macOS runner 为 LibreSSL）；仅本地回归测试可显式覆盖待测二进制。
+          if [[ -n "${MACOS_SIGNING_P12_OPENSSL_BIN:-}" ]]; then
+            P12_OPENSSL="$MACOS_SIGNING_P12_OPENSSL_BIN"
+          elif [[ -x /usr/bin/openssl ]]; then
+            P12_OPENSSL="/usr/bin/openssl"
+          elif command -v openssl >/dev/null 2>&1; then
+            P12_OPENSSL="$(command -v openssl)"
+          else
+            echo "Neither /usr/bin/openssl nor openssl is available to validate PKCS#12" >&2
+            exit 1
+          fi
+          if [[ ! -x "$P12_OPENSSL" ]]; then
+            echo "Configured PKCS#12 validation openssl binary is not executable: $P12_OPENSSL" >&2
+            exit 1
+          fi
+
+          P12_ATTEMPT_COUNT=0
+          P12_VALIDATED=0
+          P12_SUCCESS_LABEL=""
+          P12_FAILURE_LOG="$P12_LOG_DIR/failures.log"
+          : > "$P12_FAILURE_LOG"
+
+          # 单次校验必须真正返回 0 才记为成功；失败输出逐次留存用于最终诊断，绝不吞错或跳过 MAC 校验。
+          try_pkcs12() {
+            local label="$1"
+            shift
+            local output status attempt_log
+            P12_ATTEMPT_COUNT=$((P12_ATTEMPT_COUNT + 1))
+            attempt_log="$P12_LOG_DIR/attempt-${P12_ATTEMPT_COUNT}.log"
+            status=0
+            output="$("$P12_OPENSSL" pkcs12 "$@" -in "$P12_CHECK" -passin env:MACOS_SIGNING_P12_PASSWORD -noout 2>&1)" || status=$?
+            if [[ "$status" -eq 0 ]]; then
+              P12_VALIDATED=1
+              P12_SUCCESS_LABEL="$label"
+              return 0
+            fi
+            printf '%s\n' "$output" > "$attempt_log"
+            {
+              printf '  - %s [exit %s]:\n' "$label" "$status"
+              sed -n '1,20p' "$attempt_log" | sed 's/^/      /'
+            } >> "$P12_FAILURE_LOG"
+            return 1
+          }
+
+          # 回退顺序覆盖 LibreSSL、OpenSSL 3/4（含 config 未启用 legacy provider 的情况）：
+          # 默认 -> -legacy -> 显式加载 default+legacy provider（两种加载顺序）。
+          try_pkcs12 "default" \
+            || try_pkcs12 "-legacy" -legacy \
+            || try_pkcs12 "-provider default -provider legacy" -provider default -provider legacy \
+            || try_pkcs12 "-provider legacy -provider default" -provider legacy -provider default \
+            || true
+
+          if [[ "$P12_VALIDATED" -ne 1 ]]; then
+            OPENSSL_VERSION="$("$P12_OPENSSL" version 2>&1 || true)"
+            echo "PKCS#12 validation failed after ${P12_ATTEMPT_COUNT} attempts with ${P12_OPENSSL} (${OPENSSL_VERSION})." >&2
+            echo "Possible causes: MACOS_SIGNING_P12_PASSWORD does not match the PKCS#12 MAC, MACOS_SIGNING_P12_BASE64 is corrupt/truncated, or the OpenSSL build has no provider combination supporting PBE-SHA1-3DES/SHA-1." >&2
+            echo "Per-attempt failures:" >&2
+            cat "$P12_FAILURE_LOG" >&2
+            exit 1
+          fi
+          echo "Verified macOS signing secrets are present and PKCS#12 Base64 is valid using ${P12_SUCCESS_LABEL} (${P12_OPENSSL})."
+
+      - name: Import macOS signing certificate into temporary keychain
+        if: runner.os == 'macOS' && steps.macos_signing.outputs.stable == 'true'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          MACOS_SIGNING_CERT_CN: ${{ vars.MACOS_SIGNING_CERT_CN }}
+        run: bash scripts/prepare-macos-signing-keychain.sh
+
       - name: Install Linux system and packaging dependencies
         if: runner.os == 'Linux'
         run: |
@@ -324,6 +451,11 @@ jobs:
               fi
             done
           } || echo "warning: minimum macOS version diagnostic failed; continuing" >&2
+
+      - name: Restore keychain search list and remove macOS signing keychain
+        if: always() && runner.os == 'macOS' && steps.macos_signing.outputs.stable == 'true'
+        shell: bash
+        run: bash scripts/cleanup-macos-signing-keychain.sh
 
       - name: Package and smoke-test Linux AppImage and DEB
         if: matrix.platform == 'linux-x86_64'

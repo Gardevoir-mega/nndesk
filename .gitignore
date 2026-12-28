@@ -21,3 +21,10 @@
 .env
 .env.*
 !.env.example
+
+# macOS 代码签名证书敏感产物（严禁提交到仓库）
+/macos-signing/
+*.key
+*.p12
+p12-password.txt
+p12-base64.txt

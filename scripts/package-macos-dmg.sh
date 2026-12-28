@@ -131,12 +131,59 @@ cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 cp "$ROOT/README.md" "$APP_DIR/Contents/Resources/README.md"
 
-# 按 inside-out 顺序执行 ad-hoc 签名：先签嵌套 helper，再签外层 .app bundle；
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Contents/Info.plist")"
+[[ -n "$BUNDLE_ID" ]] || {
+    echo "CFBundleIdentifier is missing from packaged Info.plist" >&2
+    exit 1
+}
+
+# 仅在显式提供临时 Keychain 与预期证书身份时使用固定证书；任何部分配置都立即失败，禁止静默退化为 ad-hoc。
+SIGN_IDENTITY="-"
+EXPECTED_CERT_SHA1=""
+if [[ -n "${MACOS_SIGNING_CERT_CN:-}" || -n "${MACOS_SIGNING_CERT_SHA1:-}" || -n "${MACOS_SIGNING_KEYCHAIN_PATH:-}" ]]; then
+    [[ -n "${MACOS_SIGNING_CERT_CN:-}" && -n "${MACOS_SIGNING_CERT_SHA1:-}" && -n "${MACOS_SIGNING_KEYCHAIN_PATH:-}" ]] || {
+        echo "MACOS_SIGNING_CERT_CN, MACOS_SIGNING_CERT_SHA1 and MACOS_SIGNING_KEYCHAIN_PATH must all be configured together" >&2
+        exit 1
+    }
+    [[ -f "$MACOS_SIGNING_KEYCHAIN_PATH" ]] || {
+        echo "macOS signing keychain is missing: $MACOS_SIGNING_KEYCHAIN_PATH" >&2
+        exit 1
+    }
+    EXPECTED_CERT_SHA1="$(printf '%s' "$MACOS_SIGNING_CERT_SHA1" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+    if [[ ${#EXPECTED_CERT_SHA1} -ne 40 || "$EXPECTED_CERT_SHA1" == *[!0-9A-F]* ]]; then
+        echo "invalid MACOS_SIGNING_CERT_SHA1: expected 40 hex characters" >&2
+        exit 1
+    fi
+    ACTUAL_CERT_SHA1="$(security find-certificate -c "$MACOS_SIGNING_CERT_CN" -a -Z "$MACOS_SIGNING_KEYCHAIN_PATH" 2>/dev/null |
+        sed -n 's/.*SHA-1 hash: *//p' | head -n 1 | tr -d ' \r\n' | tr '[:lower:]' '[:upper:]')"
+    [[ "$ACTUAL_CERT_SHA1" == "$EXPECTED_CERT_SHA1" ]] || {
+        echo "certificate SHA-1 in signing keychain does not match MACOS_SIGNING_CERT_SHA1 (expected $EXPECTED_CERT_SHA1, got ${ACTUAL_CERT_SHA1:-none})" >&2
+        exit 1
+    }
+    SIGN_IDENTITY="$MACOS_SIGNING_CERT_CN"
+fi
+
+# 按 inside-out 顺序签名：先签嵌套 helper，再签外层 .app bundle；
 # 签名命令禁止使用递归选项或放宽 designated requirement，保持与 TCC 身份校验严格一致。
-codesign --force --sign - "$APP_DIR/Contents/MacOS/nndesk-host"
-codesign --force --sign - "$APP_DIR"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - --timestamp=none "$APP_DIR/Contents/MacOS/nndesk-host"
+    codesign --force --sign - --timestamp=none "$APP_DIR"
+else
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_DIR/Contents/MacOS/nndesk-host"
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_DIR"
+fi
 codesign --verify --strict "$APP_DIR/Contents/MacOS/nndesk-host"
 codesign --verify --deep --strict "$APP_DIR"
+
+# 固定证书签名后立即校验指定要求精确等于 identifier + certificate leaf，拒绝 cdhash 退化。
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    EXPECTED_DR="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$(printf '%s' "$EXPECTED_CERT_SHA1" | tr '[:upper:]' '[:lower:]')\""
+    ACTUAL_DR="$(codesign -d -r - "$APP_DIR" 2>/dev/null | sed -n 's/^designated => //p')"
+    if [[ "$ACTUAL_DR" == *cdhash* || "$ACTUAL_DR" != "$EXPECTED_DR" ]]; then
+        echo "unexpected Designated Requirement after stable signing: expected '$EXPECTED_DR', got '$ACTUAL_DR'" >&2
+        exit 1
+    fi
+fi
 
 # 严禁 .app 内部残留任何符号链接，确保与客户端更新器的零符号链接安全边界一致。
 if find "$APP_DIR" -type l -print -quit | grep -q .; then
