@@ -156,6 +156,54 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.tag }}
 
+      - name: Detect macOS stable signing support in checked-out tag
+        if: runner.os == 'macOS'
+        id: macos_sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          # workflow_dispatch 用新 workflow 重建旧 tag 时，按 checkout 出的 tag 能力决定签名方式：
+          # 含稳定签名脚本的 tag 用证书，旧 tag 保持其原始 ad-hoc 打包脚本路径。
+          if [[ -f scripts/prepare-macos-signing-keychain.sh ]] && grep -q 'MACOS_SIGNING_CERT_SHA1' scripts/package-macos-dmg.sh; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate macOS signing secrets
+        if: runner.os == 'macOS' && steps.macos_sign.outputs.stable == 'true'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_SIGNING_P12_BASE64:-}" ]]; then
+            echo "Secret MACOS_SIGNING_P12_BASE64 is missing or empty" >&2
+            exit 1
+          fi
+          if [[ -z "${MACOS_SIGNING_P12_PASSWORD:-}" ]]; then
+            echo "Secret MACOS_SIGNING_P12_PASSWORD is missing or empty" >&2
+            exit 1
+          fi
+          CLEAN_B64="$(printf '%s' "$MACOS_SIGNING_P12_BASE64" | tr -d '\r\n ')"
+          if [[ -z "$CLEAN_B64" ]]; then
+            echo "Secret MACOS_SIGNING_P12_BASE64 contains no Base64 data" >&2
+            exit 1
+          fi
+          CHECK_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/nndesk-macos-signing-check.XXXXXX")"
+          trap 'rm -f "$CHECK_FILE"' EXIT
+          chmod 600 "$CHECK_FILE"
+          if ! printf '%s' "$CLEAN_B64" | openssl base64 -d -A > "$CHECK_FILE" 2>/dev/null; then
+            echo "Secret MACOS_SIGNING_P12_BASE64 is not valid Base64" >&2
+            exit 1
+          fi
+          if [[ ! -s "$CHECK_FILE" ]]; then
+            echo "Secret MACOS_SIGNING_P12_BASE64 decoded to an empty P12 file" >&2
+            exit 1
+          fi
+          echo "Verified macOS signing secrets are configured and P12 Base64 decodes successfully"
+
       - name: Install Linux system and packaging dependencies
         if: runner.os == 'Linux'
         run: |
@@ -292,6 +340,15 @@ jobs:
             -ExpectedVersion $env:RELEASE_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Import macOS signing certificate into temporary keychain
+        if: runner.os == 'macOS' && steps.macos_sign.outputs.stable == 'true'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          MACOS_SIGNING_CERT_CN: ${{ vars.MACOS_SIGNING_CERT_CN }}
+        run: bash scripts/prepare-macos-signing-keychain.sh
+
       - name: Package and smoke-test macOS DMG and updater archive
         if: runner.os == 'macOS'
         shell: bash
@@ -345,6 +402,15 @@ jobs:
           name: release-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+      - name: Remove temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/cleanup-macos-signing-keychain.sh ]]; then
+            bash scripts/cleanup-macos-signing-keychain.sh
+          fi
 
   publish:
     name: Publish GitHub Release

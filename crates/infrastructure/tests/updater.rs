@@ -1416,9 +1416,9 @@ fn four_platform_manifest_keeps_macos_arches_distinct_and_rejects_invalid_entrie
     );
 }
 
-/// 静态锁死 macOS 打包脚本的双目标映射、架构校验、显式 target 不回退及 inside-out ad-hoc 签名边界。
+/// 静态锁死 macOS 打包脚本的双目标映射、架构校验、显式 target 不回退及 inside-out 稳定证书签名边界。
 #[test]
-fn macos_dmg_packaging_validates_targets_archs_and_signs_inside_out() {
+fn macos_dmg_packaging_validates_targets_archs_and_signs_stable_cert_inside_out() {
     let script = include_str!("../../../scripts/package-macos-dmg.sh").replace("\r\n", "\n");
     let code_lines: Vec<&str> = script
         .lines()
@@ -1441,39 +1441,83 @@ fn macos_dmg_packaging_validates_targets_archs_and_signs_inside_out() {
     assert!(code.contains("lipo -archs \"$bin_path\""));
     assert!(code.contains("verify_binary_arch \"$DESKTOP_BIN\""));
     assert!(code.contains("verify_binary_arch \"$HOST_BIN\""));
+    assert!(!code.contains("--sign -"));
 
-    let sign_lines: Vec<&str> = code_lines
-        .iter()
-        .copied()
-        .filter(|line| line.starts_with("codesign ") && line.contains("--sign -"))
-        .collect();
-    assert_eq!(
-        sign_lines,
-        vec![
-            "codesign --force --sign - \"$APP_DIR/Contents/MacOS/nndesk-host\"",
-            "codesign --force --sign - \"$APP_DIR\"",
-        ],
-        "必须按 inside-out 顺序仅签 host 再签 bundle，且签名命令禁止带 --deep 或 -r"
-    );
-    for sign_cmd in &sign_lines {
-        assert!(!sign_cmd.contains("--deep"));
-        assert!(!sign_cmd.contains(" -r ") && !sign_cmd.contains(" -r="));
+    for required in [
+        "MACOS_SIGNING_IDENTITY",
+        "MACOS_SIGNING_KEYCHAIN",
+        "MACOS_SIGNING_CERT_SHA1",
+        r#"certificate leaf = h\"$SIGNING_CERT_SHA1_LOWER\""#,
+        r#"expected_requirement="designated => identifier \"$expected_identifier\" and certificate leaf = h\"$SIGNING_CERT_SHA1_LOWER\"""#,
+        r#"awk '/^designated => / { print; exit }'"#,
+        r#"cdhash h\""#,
+        "verify_stable_signature \"$APP_DIR/Contents/MacOS/nndesk-host\"",
+        "verify_stable_signature \"$APP_DIR\"",
+        "codesign --verify --deep --strict \"$APP_DIR\"",
+    ] {
+        assert!(
+            code.contains(required),
+            "package-macos-dmg.sh missing stable-signing check: {required}"
+        );
     }
 
-    let verify_host = code
-        .find("codesign --verify --strict \"$APP_DIR/Contents/MacOS/nndesk-host\"")
-        .expect("host strict verify");
-    let verify_bundle = code
+    let sign_fn = code
+        .split_once("sign_code() {\n")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("sign_code helper");
+    assert!(sign_fn.contains("codesign --force --sign \"$SIGNING_IDENTITY\""));
+    assert!(sign_fn.contains("--keychain \"$SIGNING_KEYCHAIN\""));
+    assert!(sign_fn.contains("--timestamp=none"));
+    assert!(sign_fn.contains("--identifier \"$identifier\""));
+    assert!(!sign_fn.contains("--sign -"));
+    assert!(!sign_fn.contains("--deep"));
+    assert!(!sign_fn.contains(" -r ") && !sign_fn.contains(" -r="));
+
+    let verify_fn = code
+        .split_once("verify_stable_signature() {\n")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("verify_stable_signature helper");
+    assert!(verify_fn.contains("codesign --verify --strict \"$target\""));
+    assert!(verify_fn.contains("codesign -d -r- \"$target\""));
+    assert!(verify_fn.contains(r#"awk '/^designated => / { print; exit }'"#));
+    assert!(verify_fn.contains(
+        r#"expected_requirement="designated => identifier \"$expected_identifier\" and certificate leaf = h\"$SIGNING_CERT_SHA1_LOWER\"""#
+    ));
+    assert!(
+        verify_fn.contains(r#"if [[ "$requirement_lower" != "$expected_requirement" ]]; then"#)
+    );
+    assert!(verify_fn.contains(r#"cdhash h\""#));
+    assert!(!verify_fn.contains("--deep"));
+    assert!(!verify_fn.contains("--sign"));
+
+    let host_sign = code
+        .find("sign_code com.kongweiguang.nndesk.host \"$APP_DIR/Contents/MacOS/nndesk-host\"")
+        .expect("host sign");
+    let app_sign = code
+        .find("sign_code com.kongweiguang.nndesk \"$APP_DIR\"")
+        .expect("bundle sign");
+    let host_verify = code
+        .find("verify_stable_signature \"$APP_DIR/Contents/MacOS/nndesk-host\"")
+        .expect("host requirement verify");
+    let app_verify = code
+        .find("verify_stable_signature \"$APP_DIR\"")
+        .expect("bundle requirement verify");
+    let deep_verify = code
         .find("codesign --verify --deep --strict \"$APP_DIR\"")
         .expect("bundle deep strict verify");
-    let sign_bundle = code
-        .find("codesign --force --sign - \"$APP_DIR\"")
-        .expect("bundle sign");
-    assert!(sign_bundle < verify_host && verify_host < verify_bundle);
+    assert!(
+        host_sign < app_sign
+            && app_sign < host_verify
+            && host_verify < app_verify
+            && app_verify < deep_verify,
+        "必须按 inside-out 顺序先签 host 再签 bundle，并逐一校验稳定证书指定要求"
+    );
 }
 
 /// 静态锁死 macOS smoke 脚本共用 `verify_app_bundle()` 校验 DMG 与归档双路径，
-/// 并强制比对 Bundle ID、最低系统版本与目标单架构。
+/// 并强制比对 Bundle ID、最低系统版本、目标单架构与稳定证书指定要求。
 #[test]
 fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
     let script = include_str!("../../../scripts/smoke-macos-dmg.sh").replace("\r\n", "\n");
@@ -1494,6 +1538,9 @@ fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
         "nndesk-host",
         "codesign --verify --strict \"$app/Contents/MacOS/nndesk-host\"",
         "codesign --verify --deep --strict \"$app\"",
+        "verify_stable_signature \"$app/Contents/MacOS/nndesk-host\"",
+        "verify_stable_signature \"$app\"",
+        "com.kongweiguang.nndesk.host",
         "--version",
     ] {
         assert!(
@@ -1507,4 +1554,25 @@ fn macos_dmg_smoke_reuses_verify_app_bundle_for_dmg_and_archive() {
     assert!(script.contains("arm64|x86_64)"));
     assert!(script.contains("*macos-aarch64*)"));
     assert!(script.contains("*macos-x86_64*)"));
+
+    assert!(script.contains("MACOS_SIGNING_CERT_SHA1"));
+    assert!(script.contains(r#"certificate leaf = h\"$EXPECTED_CERT_SHA1_LOWER\""#));
+    assert!(script.contains(
+        r#"expected_requirement="designated => identifier \"$expected_identifier\" and certificate leaf = h\"$EXPECTED_CERT_SHA1_LOWER\"""#
+    ));
+    assert!(script.contains(r#"awk '/^designated => / { print; exit }'"#));
+    assert!(script.contains(r#"cdhash h\""#));
+    let verify_helper = script
+        .split_once("verify_stable_signature() {\n")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("verify_stable_signature helper");
+    assert!(verify_helper.contains("codesign -d -r- \"$target\""));
+    assert!(verify_helper.contains(
+        r#"expected_requirement="designated => identifier \"$expected_identifier\" and certificate leaf = h\"$EXPECTED_CERT_SHA1_LOWER\"""#
+    ));
+    assert!(
+        verify_helper.contains(r#"if [[ "$requirement_lower" != "$expected_requirement" ]]; then"#)
+    );
+    assert!(!verify_helper.contains("--deep"));
 }
