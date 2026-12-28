@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use nat_sim::{Gateway, NatKind};
+use nat_sim::{Gateway, NatKind, sample_random_ports};
 use nat_sim_v3::{VirtualScenario, run_virtual_matrix};
 use nndesk_domain::{
     EffectiveTraversalPlanV3, EgressBehavior, EgressNatProfile, FilteringBehavior, MappingBehavior,
@@ -35,6 +35,9 @@ use nndesk_transport::{
 };
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
+
+/// 模拟网关共用 127.0.0.1 与固定端口，串行执行本二进制内使用网关的真实 UDP 用例。
+static NAT_SIM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 绑定本地环回客户端 UDP 套接字。
 async fn client_socket() -> UdpSocket {
@@ -117,6 +120,7 @@ fn layer_a_1000_seed_virtual_nat_matrix() {
 /// 模拟器各类映射都能生成有效的预留观测，V3 与 V2 共用同一 NAT 实现。
 #[tokio::test]
 async fn shared_nat_variants_produce_bounded_observation_ports() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     let kinds = [
         NatKind::Full,
         NatKind::AddressRestricted,
@@ -131,10 +135,17 @@ async fn shared_nat_variants_produce_bounded_observation_ports() {
         NatKind::Alias,
     ];
     for (i, kind) in kinds.into_iter().enumerate() {
-        let gateway = Gateway::new(kind, 9000 + i as u64).await;
+        let seed = 9000 + i as u64;
+        let gateway = Gateway::new(kind, seed).await;
         gateway.reserve_observations(2);
         assert_ne!(gateway.planned_port(0), 0);
         assert_ne!(gateway.planned_port(1), 0);
+        assert!(
+            sample_random_ports(seed, 64)
+                .iter()
+                .all(|port| (1024..=32_767).contains(port)),
+            "真实网关随机映射端口必须保持在非临时保留端口带"
+        );
     }
 }
 
@@ -510,6 +521,7 @@ fn v3_wire_messages_roundtrip_and_require_all_feature_bits() {
 /// 提名重传不被 `just_replied` 吞没，以及取消令牌立即终止探测。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn layer_b_v3_effective_plan_and_cancel_during_probing() {
+    let _guard = NAT_SIM_LOCK.lock().await;
     let left = Arc::new(Gateway::new(NatKind::Full, 1200).await);
     let right = Arc::new(Gateway::new(NatKind::PortRestricted, 1201).await);
     let ids = identities();
@@ -601,6 +613,15 @@ async fn layer_b_v3_effective_plan_and_cancel_during_probing() {
     assert_eq!(r.remote_addr.ip(), IpAddr::V4(left.public_ip()));
     assert!(left.sent_count() > 0 && left.delivered_count() > 0);
     assert!(right.sent_count() > 0 && right.delivered_count() > 0);
+
+    // 入站过滤必须使用网关逻辑来源 IP，而非所有网关共用的物理 127.0.0.1。
+    let dest = SocketAddr::new(IpAddr::V4(right.public_ip()), l.remote_addr.port());
+    let left_source = SocketAddr::new(IpAddr::V4(left.filter_ip()), r.remote_addr.port());
+    assert!(right.accepts_inbound(dest, left_source));
+    assert!(!right.accepts_inbound(
+        dest,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), r.remote_addr.port())
+    ));
 
     // 打洞完成后继续走模拟器转发，确认胜出的双向映射可承载后续数据。
     let left_socket = UdpSocket::from_std(l.socket).unwrap();
