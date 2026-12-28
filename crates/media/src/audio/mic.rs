@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpal::{Stream, traits::DeviceTrait};
 use crossbeam_channel::Receiver;
 use nndesk_application::{
     AppError,
@@ -28,9 +27,10 @@ use crate::audio::{
     MIC_AUDIO_CHANNELS, MicrophoneAecProcessor, OPUS_AUDIO_FRAME_MS,
     OPUS_FRAME_SAMPLES_PER_CHANNEL, OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE,
     capture::{
-        CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
-        build_raw_pcm_input_stream_from_device,
+        CpalCaptureEndpoint, CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk,
+        apply_hotswap_fade_in, open_raw_pcm_input_stream,
     },
+    cpal_executor::CpalStreamHandle,
     default_playback_reference_tap,
     devices::{
         enumerate_audio_input_devices, normalize_device_selector, resolve_input_device,
@@ -40,7 +40,7 @@ use crate::audio::{
 
 /// 集成 WebRTC AEC3 回声消除、真 Opus 超低延迟编码与热切换能力的麦克风采集器。
 pub struct CpalMicrophoneCapturer {
-    stream: Option<Stream>,
+    stream: Option<CpalStreamHandle>,
     rx: Receiver<RawPcmCaptureChunk>,
     error_sink: CpalOutputErrorSink,
     aec: MicrophoneAecProcessor,
@@ -57,8 +57,9 @@ pub struct CpalMicrophoneCapturer {
     channels: u8,
 }
 
-// SAFETY: `CpalMicrophoneCapturer` 封装后台已启动的 `cpal::Stream`、线程安全 `Receiver`、
-// 纯计算 `MicrophoneAecProcessor` / `OpusAudioEncoder` 及受管 MTA 监听器，在工作线程独占移动并在 `Drop` 时有序回收。
+// SAFETY: `CpalMicrophoneCapturer` 封装受管 cpal 流句柄、线程安全 `Receiver`、
+// 纯计算 `MicrophoneAecProcessor` / `OpusAudioEncoder` 及受管 MTA 监听器；真实 cpal 流常驻 COM 执行线程，
+// 句柄在 `Drop` 时回到该线程有序关闭并回收。
 unsafe impl Send for CpalMicrophoneCapturer {}
 
 impl CpalMicrophoneCapturer {
@@ -126,8 +127,7 @@ impl CpalMicrophoneCapturer {
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         {
-            let host = cpal::default_host();
-            let _ = resolve_input_device(&host, normalized.as_deref())?;
+            let _ = resolve_input_device(normalized.as_deref())?;
         }
         self.stream = None;
         let (new_stream, new_rx, new_error_sink) =
@@ -276,15 +276,17 @@ impl AudioCapturer for CpalMicrophoneCapturer {
 fn build_microphone_capture_stream(
     device_selector: Option<&str>,
     invalidated: Arc<AtomicBool>,
-) -> Result<(Stream, Receiver<RawPcmCaptureChunk>, CpalOutputErrorSink), AppError> {
-    let host = cpal::default_host();
-    let device = resolve_input_device(&host, device_selector)?;
-    let supported = device
-        .default_input_config()
-        .map_err(|err| AppError::Media(format!("获取麦克风输入配置失败：{err}")))?;
-    build_raw_pcm_input_stream_from_device(
-        &device,
-        supported,
+) -> Result<
+    (
+        CpalStreamHandle,
+        Receiver<RawPcmCaptureChunk>,
+        CpalOutputErrorSink,
+    ),
+    AppError,
+> {
+    open_raw_pcm_input_stream(
+        CpalCaptureEndpoint::Input,
+        device_selector,
         usize::from(MIC_AUDIO_CHANNELS),
         OPUS_FRAME_SAMPLES_PER_CHANNEL,
         invalidated,

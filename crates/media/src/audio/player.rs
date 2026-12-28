@@ -20,7 +20,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cpal::{Stream, StreamConfig, traits::DeviceTrait};
 use nndesk_application::{
     AppError,
     ports::media::{AudioFrame, AudioPlayer},
@@ -35,11 +34,12 @@ use crate::audio::{
     DECLICK_CROSSFADE_MS, DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, LockFreeAudioRingBuffer,
     MAX_CATCHUP_DRIFT_PPM, MAX_STEADY_DRIFT_PPM, RingStats, STREAM_AUDIO_CHANNELS,
     STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler,
-    cpal_stream::{CpalOutputErrorSink, build_f32_output_stream_from_device},
+    cpal_executor::CpalStreamHandle,
+    cpal_stream::{CpalOutputErrorSink, open_f32_output_stream},
     default_playback_reference_tap,
     devices::{
-        enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
-        try_open_with_default_fallback,
+        enumerate_audio_output_devices, normalize_device_selector, probe_output_device_config,
+        resolve_output_device, try_open_with_default_fallback,
     },
     monotonic_now_us,
     opus_codec::PlayerPacketDecoder,
@@ -844,7 +844,7 @@ fn run_playback_worker(runtime: Arc<PlayerRuntime>, mut pipeline: PlaybackPipeli
 
 /// 一次已启动的播放会话：持有 CPAL 流、解码工作线程与运行期共享状态。
 struct PlaybackSession {
-    stream: Option<Stream>,
+    stream: Option<CpalStreamHandle>,
     runtime: Arc<PlayerRuntime>,
     worker: Option<JoinHandle<()>>,
 }
@@ -887,7 +887,8 @@ pub struct CpalAudioPlayer {
     _wasapi_watcher: Option<crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher>,
 }
 
-// SAFETY: `CpalAudioPlayer` 封装已启动的后台 `cpal::Stream`、受管解码线程与受管 MTA 监听器。
+// SAFETY: `CpalAudioPlayer` 封装受管 cpal 流句柄、受管解码线程与受管 MTA 监听器；
+// 真实 cpal 流常驻 COM 执行线程，句柄析构时同步回到该线程关闭并回收。
 unsafe impl Send for CpalAudioPlayer {}
 
 impl CpalAudioPlayer {
@@ -1022,8 +1023,7 @@ impl CpalAudioPlayer {
         }
         let normalized = normalize_device_selector(device_selector);
         {
-            let host = cpal::default_host();
-            let _ = resolve_output_device(&host, normalized.as_deref())?;
+            let _ = resolve_output_device(normalized.as_deref())?;
         }
 
         // 先显式停止并关闭旧播放流句柄，防止同一声卡子端点句柄独占冲突。
@@ -1180,13 +1180,7 @@ fn build_playback_session(
     reference_tap: Option<Arc<AudioRenderReferenceTap>>,
     invalidated: Arc<AtomicBool>,
 ) -> Result<PlaybackSession, AppError> {
-    let host = cpal::default_host();
-    let device = resolve_output_device(&host, target_device)?;
-    let supported = device
-        .default_output_config()
-        .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?;
-    let sample_format = supported.sample_format();
-    let stream_config: StreamConfig = supported.into();
+    let (sample_format, stream_config) = probe_output_device_config(target_device)?;
     let dst_rate = stream_config.sample_rate;
     let dst_channels = usize::from(stream_config.channels).max(1);
 
@@ -1210,8 +1204,8 @@ fn build_playback_session(
         .map_err(|err| AppError::Media(format!("启动音频解码播放线程失败：{err}")))?;
 
     let mut renderer = RealtimeAudioRenderer::new(Arc::clone(&playback));
-    let stream_result = build_f32_output_stream_from_device(
-        &device,
+    let stream_result = open_f32_output_stream(
+        target_device,
         sample_format,
         stream_config,
         output_errors,

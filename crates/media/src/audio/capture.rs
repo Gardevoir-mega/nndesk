@@ -16,9 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(windows)]
-use cpal::traits::HostTrait;
-use cpal::{Stream, traits::DeviceTrait};
 use crossbeam_channel::Receiver;
 use nndesk_application::{
     AppError,
@@ -26,12 +23,15 @@ use nndesk_application::{
 };
 use tracing::{debug, info, warn};
 
+use crate::audio::cpal_executor::CpalStreamHandle;
 pub(crate) use crate::audio::cpal_stream::{
-    CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
-    build_raw_pcm_input_stream_from_device,
+    CpalCaptureEndpoint, CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk,
+    apply_hotswap_fade_in, open_raw_pcm_input_stream,
 };
 #[cfg(windows)]
-use crate::audio::devices::probe_virtual_speaker_output_device;
+use crate::audio::devices::{
+    has_default_output_device, probe_virtual_speaker_output_device, resolve_output_device_id,
+};
 pub use crate::audio::mic::CpalMicrophoneCapturer;
 use crate::audio::{
     AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap, DEFAULT_AUDIO_REBIND_BACKOFF,
@@ -117,7 +117,7 @@ enum LoopbackBackend {
     #[cfg(windows)]
     Wasapi(crate::audio::win_wasapi_loopback::WasapiLoopbackStream),
     Cpal {
-        _stream: Stream,
+        _stream: CpalStreamHandle,
         rx: Receiver<RawPcmCaptureChunk>,
         errors: CpalOutputErrorSink,
     },
@@ -138,7 +138,8 @@ pub struct CpalAudioCapturer {
     channels: u8,
 }
 
-// SAFETY: 底层 WASAPI 工作线程或已启动 `cpal::Stream` 均通过有界线程安全通道传输 PCM 块，析构时统一停止回收。
+// SAFETY: 底层原生 WASAPI 工作线程与受管 cpal 流句柄均通过有界线程安全通道传输 PCM 块，
+// cpal 真实流对象常驻 COM 执行线程，句柄析构时回到该线程同步停止回收。
 unsafe impl Send for CpalAudioCapturer {}
 
 impl CpalAudioCapturer {
@@ -190,8 +191,7 @@ impl CpalAudioCapturer {
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         if let Some(target) = normalized.as_deref() {
-            let host = cpal::default_host();
-            let _ = resolve_output_device(&host, Some(target))?;
+            let _ = resolve_output_device(Some(target))?;
         }
         // 先干净关闭旧流释放底层 WASAPI/CPAL 句柄，再在新端点上启动采集流。
         self.backend = None;
@@ -364,15 +364,9 @@ fn open_loopback_backend(
         // 解析目标输出设备 WASAPI Endpoint ID：
         // - `None` 时检查系统默认输出设备；若无默认物理输出设备，仅尝试查找虚拟扬声器输出设备；
         // - `Some(sel)` 时通过输出设备列表将友好名称或 ID 统一解析为精确 WASAPI Endpoint ID。
-        let host = cpal::default_host();
         let resolved_endpoint_id = if let Some(sel) = device_selector {
-            let dev = resolve_output_device(&host, Some(sel))?;
-            Some(
-                dev.id().map(|d| d.id().to_owned()).map_err(|err| {
-                    AppError::Media(format!("读取输出设备 WASAPI ID 失败：{err}"))
-                })?,
-            )
-        } else if host.default_output_device().is_some() {
+            Some(resolve_output_device_id(sel)?)
+        } else if has_default_output_device() {
             None
         } else if let Some(virtual_spk) = probe_virtual_speaker_output_device() {
             Some(virtual_spk.id)
@@ -390,19 +384,14 @@ fn open_loopback_backend(
         }
     }
 
-    let host = cpal::default_host();
-    let device = resolve_output_device(&host, device_selector)?;
-    let supported = device
-        .default_output_config()
-        .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?;
     let frame_samples = samples_per_frame(
         STREAM_AUDIO_SAMPLE_RATE,
         STREAM_AUDIO_CHANNELS,
         OPUS_AUDIO_FRAME_MS,
     );
-    let (stream, rx, errors) = build_raw_pcm_input_stream_from_device(
-        &device,
-        supported,
+    let (stream, rx, errors) = open_raw_pcm_input_stream(
+        CpalCaptureEndpoint::OutputLoopback,
+        device_selector,
         usize::from(STREAM_AUDIO_CHANNELS),
         frame_samples,
         invalidated,

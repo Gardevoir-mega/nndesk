@@ -11,6 +11,8 @@ pub mod aec;
 #[cfg(feature = "desktop")]
 pub mod capture;
 #[cfg(feature = "desktop")]
+pub(crate) mod cpal_executor;
+#[cfg(feature = "desktop")]
 pub(crate) mod cpal_input;
 #[cfg(feature = "desktop")]
 pub(crate) mod cpal_stream;
@@ -75,8 +77,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "desktop")]
-use cpal::traits::HostTrait;
 use nndesk_application::{AppError, ports::media::AudioFrame};
 
 /// 音频网络 ingress、解码 worker 与抖动缓冲共用的进程单调微秒时钟。
@@ -98,8 +98,7 @@ pub fn monotonic_now_us() -> u64 {
 pub fn has_audio_capture_endpoint() -> bool {
     #[cfg(windows)]
     {
-        let host = cpal::default_host();
-        host.default_output_device().is_some() || probe_virtual_speaker_output_device().is_some()
+        devices::has_default_output_device() || probe_virtual_speaker_output_device().is_some()
     }
     #[cfg(target_os = "macos")]
     {
@@ -118,8 +117,7 @@ pub fn has_audio_capture_endpoint() -> bool {
 /// 探测本机是否存在可用于远程声音播放的输出音频端点。
 #[cfg(feature = "desktop")]
 pub fn has_audio_playback_endpoint() -> bool {
-    let host = cpal::default_host();
-    host.default_output_device().is_some() || !enumerate_audio_output_devices().is_empty()
+    devices::has_default_output_device() || !enumerate_audio_output_devices().is_empty()
 }
 
 /// 音频设备热重绑最小重试退避间隔（防止全部音频输出拔出时忙等占满 CPU）。

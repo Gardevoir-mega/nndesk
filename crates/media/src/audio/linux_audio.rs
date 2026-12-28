@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::audio::{
     OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
-    devices::normalize_device_selector, samples_per_frame,
+    cpal_executor, devices::normalize_device_selector, samples_per_frame,
 };
 
 /// 有界音频帧队列上限（6 帧 × 10ms = 60ms），消费者滞后时丢弃旧帧防止音频延迟累积。
@@ -659,20 +659,23 @@ pub fn detect_linux_monitor_source() -> Option<String> {
         }
     }
 
-    // 兜底检查 cpal 是否直接暴露了带 monitor 标识的输入设备。
-    let host = cpal::default_host();
-    if let Ok(devices) = host.input_devices() {
-        for dev in devices {
-            if let Ok(desc) = dev.description() {
-                let name = desc.name().to_owned();
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".monitor") || lower.contains("monitor of") {
-                    return Some(name);
+    // 兜底检查 cpal 是否直接暴露了带 monitor 标识的输入设备（所有 cpal 访问统一经 COM 执行器）。
+    cpal_executor::with_host("探测 Linux monitor 输入源", |host, _| {
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if let Ok(desc) = dev.description() {
+                    let name = desc.name().to_owned();
+                    let lower = name.to_ascii_lowercase();
+                    if lower.ends_with(".monitor") || lower.contains("monitor of") {
+                        return Ok(Some(name));
+                    }
                 }
             }
         }
-    }
-    None
+        Ok(None)
+    })
+    .ok()
+    .flatten()
 }
 
 /// 判断本机 Linux 是否具备真实的 `.monitor` 系统音频环回采集能力。

@@ -240,10 +240,9 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
         );
     }
 
-    let host = cpal::default_host();
     // 传入不存在的输出设备标识符必须报错，严禁静默回退。
-    assert!(resolve_output_device(&host, Some("__nonexistent_output_endpoint_id__")).is_err());
-    assert!(resolve_input_device(&host, Some("__nonexistent_mic_endpoint_id__")).is_err());
+    assert!(resolve_output_device(Some("__nonexistent_output_endpoint_id__")).is_err());
+    assert!(resolve_input_device(Some("__nonexistent_mic_endpoint_id__")).is_err());
 
     // 若本机存在物理麦克风输入设备，将其名称/ID 传给 `resolve_output_device` 必须被拒绝（除非同名虚拟线同时存在于输出列表）。
     for mic in &inputs {
@@ -252,7 +251,7 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
             .any(|o| o.id.eq_ignore_ascii_case(&mic.id) || o.name.eq_ignore_ascii_case(&mic.name));
         if !same_in_outputs {
             assert!(
-                resolve_output_device(&host, Some(&mic.id)).is_err(),
+                resolve_output_device(Some(&mic.id)).is_err(),
                 "纯麦克风输入端点 `{}` 绝不允许通过输出/环回设备选择器打开",
                 mic.name
             );

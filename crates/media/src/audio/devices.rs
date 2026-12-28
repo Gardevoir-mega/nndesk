@@ -11,11 +11,14 @@
 //! @author kongweiguang
 
 use cpal::{
-    Device, Host,
+    Device, Host, SampleFormat, StreamConfig,
     traits::{DeviceTrait, HostTrait},
 };
 use nndesk_application::AppError;
 pub use nndesk_domain::AudioDeviceBrief;
+use tracing::warn;
+
+use crate::audio::cpal_executor;
 
 /// 常见虚拟音频线/虚拟麦克风渲染端点名称特征表（小写子串与中文关键字匹配）。
 const VIRTUAL_MIC_RENDER_PATTERNS: &[&str] = &[
@@ -609,7 +612,19 @@ where
 
 /// 枚举当前主机全部可用的音频播放（输出）设备列表（已保序去重，默认设备排在首位）。
 pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    match cpal_executor::with_host("枚举音频输出设备", |host, _| {
+        Ok(enumerate_output_devices_on_host(host))
+    }) {
+        Ok(devices) => devices,
+        Err(err) => {
+            warn!("枚举音频输出设备失败：{err}");
+            Vec::new()
+        }
+    }
+}
+
+/// 在已处于 cpal COM 执行线程的 `Host` 上枚举输出设备。
+fn enumerate_output_devices_on_host(host: &Host) -> Vec<AudioDeviceInfo> {
     let default_id = host
         .default_output_device()
         .map(|dev| DefaultEndpointIdentity::from_device(&dev));
@@ -621,7 +636,19 @@ pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
 
 /// 枚举当前主机全部可用的麦克风（输入）设备列表（已保序去重，默认设备排在首位）。
 pub fn enumerate_audio_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    match cpal_executor::with_host("枚举麦克风输入设备", |host, _| {
+        Ok(enumerate_input_devices_on_host(host))
+    }) {
+        Ok(devices) => devices,
+        Err(err) => {
+            warn!("枚举麦克风输入设备失败：{err}");
+            Vec::new()
+        }
+    }
+}
+
+/// 在已处于 cpal COM 执行线程的 `Host` 上枚举输入设备。
+fn enumerate_input_devices_on_host(host: &Host) -> Vec<AudioDeviceInfo> {
     let default_id = host
         .default_input_device()
         .map(|dev| DefaultEndpointIdentity::from_device(&dev));
@@ -631,13 +658,131 @@ pub fn enumerate_audio_input_devices() -> Vec<AudioDeviceInfo> {
     collect_device_infos(devices, default_id.as_ref())
 }
 
-/// 按选择器（设备后端 ID、`host:id` 或友好名称）解析目标音频输出设备。
+/// 按选择器（设备后端 ID、`host:id` 或友好名称）解析目标音频输出设备并返回纯数据摘要。
 ///
 /// 设计约束与取舍：
+/// - 在常驻 cpal COM 执行线程内完成设备解析与属性读取，不向调用方泄漏 `cpal::Device` COM 对象；
 /// - `selector = Some(target)`：严格在输出流向匹配（优先精确匹配唯一端点 ID；按名称匹配遇到同名多端点时优先选活跃默认端点），
 ///   找不到立即返回 `AppError::NotFound`，绝不静默回退到其他扬声器；
 /// - `selector = None`：优先系统默认输出设备；无默认物理播放设备时仅尝试输出列表中的虚拟扬声器，**严禁回退打开物理麦克风**。
-pub fn resolve_output_device(host: &Host, selector: Option<&str>) -> Result<Device, AppError> {
+pub fn resolve_output_device(selector: Option<&str>) -> Result<AudioDeviceInfo, AppError> {
+    let selector = selector.map(str::to_owned);
+    cpal_executor::with_host("解析音频输出设备", move |host, _| {
+        resolve_output_device_info_on_host(host, selector.as_deref())
+    })
+}
+
+/// 在 cpal COM 执行线程内解析输出设备并生成展示摘要。
+fn resolve_output_device_info_on_host(
+    host: &Host,
+    selector: Option<&str>,
+) -> Result<AudioDeviceInfo, AppError> {
+    let default_identity = host
+        .default_output_device()
+        .map(|dev| DefaultEndpointIdentity::from_device(&dev));
+    let device = resolve_output_device_on_host(host, selector)?;
+    device_to_info(&device, default_identity.as_ref(), "音频输出设备")
+}
+
+/// 按选择器（设备后端 ID、`host:id` 或友好名称）解析目标麦克风输入设备并返回纯数据摘要（绝不回退输出环回端点）。
+pub fn resolve_input_device(selector: Option<&str>) -> Result<AudioDeviceInfo, AppError> {
+    let selector = selector.map(str::to_owned);
+    cpal_executor::with_host("解析麦克风输入设备", move |host, _| {
+        resolve_input_device_info_on_host(host, selector.as_deref())
+    })
+}
+
+/// 在 cpal COM 执行线程内解析输入设备并生成展示摘要。
+fn resolve_input_device_info_on_host(
+    host: &Host,
+    selector: Option<&str>,
+) -> Result<AudioDeviceInfo, AppError> {
+    let default_identity = host
+        .default_input_device()
+        .map(|dev| DefaultEndpointIdentity::from_device(&dev));
+    let device = resolve_input_device_on_host(host, selector)?;
+    device_to_info(&device, default_identity.as_ref(), "麦克风输入设备")
+}
+
+/// 在 cpal COM 执行线程内解析输出设备并返回底层端点 ID（供 Windows 原生 WASAPI Loopback 精确绑定）。
+#[cfg(windows)]
+pub(crate) fn resolve_output_device_id(selector: &str) -> Result<String, AppError> {
+    let selector = selector.to_owned();
+    cpal_executor::with_host("读取输出设备端点 ID", move |host, _| {
+        let device = resolve_output_device_on_host(host, Some(&selector))?;
+        device
+            .id()
+            .map(|id| id.id().to_owned())
+            .map_err(|err| AppError::Media(format!("读取输出设备 WASAPI ID 失败：{err}")))
+    })
+}
+
+/// 只读探测系统当前是否存在默认播放输出设备（在常驻 cpal COM 执行线程内完成）。
+pub(crate) fn has_default_output_device() -> bool {
+    match cpal_executor::with_host("探测系统默认输出设备", |host, _| {
+        Ok(host.default_output_device().is_some())
+    }) {
+        Ok(found) => found,
+        Err(err) => {
+            warn!("探测系统默认输出设备失败：{err}");
+            false
+        }
+    }
+}
+
+/// 在常驻 cpal COM 执行线程内解析目标输出设备并读取默认输出配置（采样格式与流配置）。
+pub(crate) fn probe_output_device_config(
+    selector: Option<&str>,
+) -> Result<(SampleFormat, StreamConfig), AppError> {
+    let selector = selector.map(str::to_owned);
+    cpal_executor::with_host("读取音频输出设备配置", move |host, _| {
+        let device = resolve_output_device_on_host(host, selector.as_deref())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?;
+        let sample_format = supported.sample_format();
+        let stream_config: StreamConfig = supported.into();
+        Ok((sample_format, stream_config))
+    })
+}
+
+/// 将已解析的 cpal 设备转换为纯数据设备摘要，避免 `cpal::Device` 跨线程离开 COM 执行器。
+fn device_to_info(
+    device: &Device,
+    default_identity: Option<&DefaultEndpointIdentity>,
+    kind_label: &'static str,
+) -> Result<AudioDeviceInfo, AppError> {
+    let desc = device
+        .description()
+        .map_err(|err| AppError::Media(format!("读取{kind_label}名称失败：{err}")))?;
+    let name = collapse_whitespace(desc.name());
+    if name.is_empty() {
+        return Err(AppError::Media(format!("{kind_label}返回空名称")));
+    }
+    let raw_id = device
+        .id()
+        .ok()
+        .map(|id| id.id().trim().to_owned())
+        .filter(|id| !id.is_empty());
+    let is_default =
+        default_identity.is_some_and(|def| def.matches(raw_id.as_deref().unwrap_or(""), &name));
+    let id = raw_id.unwrap_or_else(|| name.clone());
+    let is_virtual = classify_virtual_audio_family(&name).is_some()
+        || is_virtual_mic_render_endpoint_name(&name)
+        || is_virtual_speaker_endpoint_name(&name);
+    Ok(AudioDeviceInfo {
+        id,
+        name,
+        is_default,
+        is_virtual,
+    })
+}
+
+/// 在给定 `cpal::Host` 上解析目标音频输出设备（仅允许在 cpal COM 执行线程内调用）。
+pub(crate) fn resolve_output_device_on_host(
+    host: &Host,
+    selector: Option<&str>,
+) -> Result<Device, AppError> {
     if let Some(target) = selector {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -673,8 +818,11 @@ pub fn resolve_output_device(host: &Host, selector: Option<&str>) -> Result<Devi
     ))
 }
 
-/// 按选择器（设备后端 ID、`host:id` 或友好名称）解析目标麦克风输入设备（绝不回退输出环回端点）。
-pub fn resolve_input_device(host: &Host, selector: Option<&str>) -> Result<Device, AppError> {
+/// 在给定 `cpal::Host` 上解析目标麦克风输入设备（仅允许在 cpal COM 执行线程内调用）。
+pub(crate) fn resolve_input_device_on_host(
+    host: &Host,
+    selector: Option<&str>,
+) -> Result<Device, AppError> {
     if let Some(target) = selector {
         let trimmed = target.trim();
         if trimmed.is_empty() {

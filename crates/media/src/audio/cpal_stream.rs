@@ -17,8 +17,10 @@ use cpal::{
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use nndesk_application::AppError;
 
+use super::cpal_executor::{self, CpalStreamHandle};
 pub(crate) use super::cpal_input::RawPcmCaptureChunk;
 use super::cpal_input::{CaptureFramePool, MAX_QUEUED_RAW_PCM_CHUNKS};
+use super::devices::{resolve_input_device_on_host, resolve_output_device_on_host};
 
 /// CPAL 输出错误通过原子槽发布，实际格式化/日志由播放工作线程在非实时上下文完成。
 #[derive(Clone)]
@@ -104,9 +106,63 @@ pub(crate) fn apply_hotswap_fade_in(
     }
 }
 
-/// 在给定 `cpal::Device` 上启动有状态重采样定长分帧输入流（覆盖 `F32`/`I16`/`U16`/`I32` 采样格式）。
+/// CPAL 采集流的目标端点点位：麦克风输入端点或输出设备环回端点。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CpalCaptureEndpoint {
+    Input,
+    OutputLoopback,
+}
+
+/// 在常驻 cpal COM 执行线程内解析目标端点、读取默认配置并启动有状态重采样定长分帧输入流。
+///
+/// 设计约束：`cpal::Device`/`cpal::Stream` 不离开 COM 执行线程，外部仅接收可跨线程流句柄与通道端点。
+pub(crate) fn open_raw_pcm_input_stream(
+    endpoint: CpalCaptureEndpoint,
+    device_selector: Option<&str>,
+    dst_channels: usize,
+    frame_samples: usize,
+    invalidated: Arc<AtomicBool>,
+    stream_label: &'static str,
+) -> Result<
+    (
+        CpalStreamHandle,
+        Receiver<RawPcmCaptureChunk>,
+        CpalOutputErrorSink,
+    ),
+    AppError,
+> {
+    let selector = device_selector.map(str::to_owned);
+    cpal_executor::with_host("构建 cpal 采集流", move |host, store| {
+        let device = match endpoint {
+            CpalCaptureEndpoint::Input => resolve_input_device_on_host(host, selector.as_deref())?,
+            CpalCaptureEndpoint::OutputLoopback => {
+                resolve_output_device_on_host(host, selector.as_deref())?
+            }
+        };
+        let supported = match endpoint {
+            CpalCaptureEndpoint::Input => device
+                .default_input_config()
+                .map_err(|err| AppError::Media(format!("获取麦克风输入配置失败：{err}")))?,
+            CpalCaptureEndpoint::OutputLoopback => device
+                .default_output_config()
+                .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?,
+        };
+        let (stream, rx, errors) = build_raw_pcm_input_stream_on_device(
+            &device,
+            supported,
+            dst_channels,
+            frame_samples,
+            invalidated,
+            stream_label,
+        )?;
+        let handle = store.register(stream);
+        Ok((handle, rx, errors))
+    })
+}
+
+/// 在给定 `cpal::Device` 上启动有状态重采样定长分帧输入流（仅在 cpal COM 执行线程内调用）。
 /// RT 输入回调只使用固定栈转换、构造期预分配的重采样/暂存容量及可回收帧池，不分配堆内存或记录日志。
-pub(crate) fn build_raw_pcm_input_stream_from_device(
+fn build_raw_pcm_input_stream_on_device(
     device: &Device,
     supported: SupportedStreamConfig,
     dst_channels: usize,
@@ -183,8 +239,35 @@ pub(crate) fn build_raw_pcm_input_stream_from_device(
     Ok((stream, rx, error_sink))
 }
 
-/// 在给定输出 `cpal::Device` 上构建并启动实时渲染流（兼容 `F32`/`I16`/`U16`/`I32` 声卡输出格式）。
-pub(crate) fn build_f32_output_stream_from_device<F>(
+/// 在常驻 cpal COM 执行线程内解析目标输出设备并构建/启动实时渲染流（兼容 `F32`/`I16`/`U16`/`I32`）。
+///
+/// 设计约束：`cpal::Device`/`cpal::Stream` 全程留在 COM 执行线程，仅把真实流句柄包装成可 `Send` 的 ID 返回。
+pub(crate) fn open_f32_output_stream<F>(
+    device_selector: Option<&str>,
+    sample_format: SampleFormat,
+    stream_config: StreamConfig,
+    error_sink: CpalOutputErrorSink,
+    render_cb: F,
+) -> Result<CpalStreamHandle, AppError>
+where
+    F: FnMut(&mut [f32]) + Send + 'static,
+{
+    let selector = device_selector.map(str::to_owned);
+    cpal_executor::with_host("构建 cpal 音频播放流", move |host, store| {
+        let device = resolve_output_device_on_host(host, selector.as_deref())?;
+        let stream = build_f32_output_stream_on_device(
+            &device,
+            sample_format,
+            stream_config,
+            error_sink,
+            render_cb,
+        )?;
+        Ok(store.register(stream))
+    })
+}
+
+/// 在给定输出 `cpal::Device` 上构建并启动实时渲染流（仅在 cpal COM 执行线程内调用）。
+fn build_f32_output_stream_on_device<F>(
     device: &Device,
     sample_format: SampleFormat,
     stream_config: StreamConfig,
