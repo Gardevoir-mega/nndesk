@@ -73,7 +73,8 @@ pub enum VirtualFileDragOutcome {
     Rejected,
 }
 
-/// 非阻塞判断当前系统剪贴板是否由本进程挂载的远端虚拟文件占位（Windows 检测私有格式 + 序列号，跨平台检测自有序号与写入窗口）。
+/// 非阻塞判断当前系统剪贴板是否由本进程挂载的远端虚拟文件占位（Windows 检测私有格式 + 序列号，
+/// macOS 检测只读来源 UTI + 序列号，跨平台检测写入窗口与自有序号）。
 pub fn system_clipboard_has_virtual_origin_marker() -> bool {
     if is_placing_virtual_clipboard() {
         return true;
@@ -82,6 +83,12 @@ pub fn system_clipboard_has_virtual_origin_marker() -> bool {
         .is_some_and(is_own_virtual_clipboard_sequence)
     {
         return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if crate::platform::mac_pasteboard_promise::mac_pasteboard_has_origin_marker() {
+            return true;
+        }
     }
     #[cfg(windows)]
     {

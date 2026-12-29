@@ -35,6 +35,10 @@ pub const MAC_PASTEBOARD_TRANSIENT_UTI: &str = "org.nspasteboard.TransientType";
 /// macOS `NSPasteboard` 自有虚拟剪贴板来源标记：必须使用合法 reverse-DNS UTI，
 /// 否则 AppKit 会拒绝写入并在并发挂载时触发非线程安全告警崩溃。
 pub const MAC_PASTEBOARD_ORIGIN_UTI: &str = "com.kongweiguang.nndesk.virtual-clipboard-origin";
+/// 旧版本 macOS 写入的非标准来源标记（`NNDeskVirtualClipboardOrigin`）。
+///
+/// 仅用于轮询/读取端兼容旧版本或旧粘贴板内容，绝不再作为 `NSPasteboard` UTI 写入。
+pub const MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE: &str = "NNDeskVirtualClipboardOrigin";
 
 /// 单个待挂载至 macOS `NSPasteboard` 延迟承诺的目录树节点描述。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,8 +245,24 @@ impl PasteboardPromiseStageCache {
         Ok(top_paths)
     }
 
-    /// 撤回当前虚拟文件承诺（取消在途拉流并删除该批次暂存文件）。
-    pub fn withdraw_current(&self) {
+    /// 仅取消在途拉流并阻止新的兑现请求，保留活动状态与暂存目录。
+    ///
+    /// 用于撤回序列的第一步：先让 `NSPasteboardItemDataProvider` 停止兑现、由 Objective-C 侧撤回
+    /// provider 并清空系统粘贴板标记，最后再调用 [`Self::cleanup_active`] 删除暂存目录。
+    pub fn cancel_inflight(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(st) = guard.as_ref() {
+            for entry in &st.entries {
+                if let Some(idx) = entry.source_file_index {
+                    st.source.cancel(idx);
+                }
+            }
+        }
+    }
+
+    /// 取走活动 offer 并删除其暂存目录（撤回序列的最后一步，幂等）。
+    pub fn cleanup_active(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.own_change_count.store(-1, Ordering::Release);
         let prev = self.active.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -254,6 +274,12 @@ impl PasteboardPromiseStageCache {
             }
             let _ = fs::remove_dir_all(&st.offer_dir);
         }
+    }
+
+    /// 撤回当前虚拟文件承诺（取消在途拉流并删除该批次暂存文件）。
+    pub fn withdraw_current(&self) {
+        self.cancel_inflight();
+        self.cleanup_active();
     }
 
     /// 会话结束时彻底撤回承诺并递归清理整个会话暂存根目录。

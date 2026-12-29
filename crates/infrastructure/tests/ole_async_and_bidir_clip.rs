@@ -20,14 +20,15 @@ use nndesk_application::ports::system::{ClipboardPayload, ClipboardPort};
 use nndesk_infrastructure::platform::{
     clipboard::{ClipboardBackend, MemoryClipboardBackend, SystemClipboardPort},
     virtual_file_source::{
-        SequentialVirtualFileStream, VirtualFileDescriptor, VirtualSeekOrigin,
-        WIN_VIRTUAL_CLIPBOARD_ORIGIN_FORMAT, is_own_virtual_clipboard_sequence,
-        is_virtual_clipboard_origin_format,
+        SequentialVirtualFileStream, VirtualClipboardWriteGuard, VirtualFileDescriptor,
+        VirtualFileError, VirtualSeekOrigin, WIN_VIRTUAL_CLIPBOARD_ORIGIN_FORMAT,
+        is_own_virtual_clipboard_sequence, is_virtual_clipboard_origin_format,
         promise_cache::{
-            MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_ORIGIN_UTI, MAC_PASTEBOARD_TRANSIENT_UTI,
-            PasteboardPromiseStageCache,
+            MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE, MAC_PASTEBOARD_ORIGIN_UTI,
+            MAC_PASTEBOARD_TRANSIENT_UTI, PasteboardPromiseStageCache,
         },
     },
+    win_virtual_file_drop::system_clipboard_has_virtual_origin_marker,
 };
 use ole_async_support::{CountingMemorySource, sample_promise_tree_entries};
 use tempfile::tempdir;
@@ -154,6 +155,110 @@ fn mac_pasteboard_objc_and_rust_origin_utis_stay_in_sync() {
         literal, WIN_VIRTUAL_CLIPBOARD_ORIGIN_FORMAT,
         "macOS 来源标记不得复用 Windows 私有格式名（非合法 UTI）"
     );
+
+    // 旧版非标准 UTI 只读兼容：常量必须与 `.m` 中只读 legacy 常量一致，且不得与新 UTI 混用。
+    let legacy_decl = objc
+        .split_once("static NSPasteboardType const kNNDeskLegacyOriginType")
+        .expect("kNNDeskLegacyOriginType declaration")
+        .1;
+    let legacy_literal = legacy_decl
+        .split_once("@\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(value, _)| value)
+        .expect("kNNDeskLegacyOriginType literal string");
+    assert_eq!(legacy_literal, MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE);
+    assert_eq!(legacy_literal, WIN_VIRTUAL_CLIPBOARD_ORIGIN_FORMAT);
+    assert!(!is_valid_mac_pasteboard_uti_name(legacy_literal));
+
+    // 只读探测契约：同时识别新旧来源标记，且只能访问类型/changeCount 元数据，禁止数据读取与主线程 hop。
+    let probe_fn = objc
+        .split_once("int nndesk_mac_pb_has_origin_marker(void)")
+        .expect("nndesk_mac_pb_has_origin_marker definition")
+        .1;
+    let probe_body = probe_fn
+        .split_once("/// 读取宿主机")
+        .map(|(body, _)| body)
+        .unwrap_or(probe_fn);
+    assert!(probe_body.contains("kNNDeskOriginType"));
+    assert!(probe_body.contains("kNNDeskLegacyOriginType"));
+    assert!(probe_body.contains("[pb changeCount]"));
+    for forbidden in [
+        "dataForType:",
+        "stringForType:",
+        "readObjectsForClasses:",
+        "nndesk_mac_pb_run_on_main",
+        "dispatch_sync",
+    ] {
+        assert!(
+            !probe_body.contains(forbidden),
+            "只读来源探测不得调用 {forbidden}"
+        );
+    }
+}
+
+/// 自定义后端：把虚拟来源探测委托给全局写入守卫/自有序号/平台标记，
+/// 用于验证 macOS 挂载守卫在轮询线程中能立即阻断读写窗口内的误判。
+struct GuardAwareClipboardBackend {
+    files: Vec<PathBuf>,
+}
+
+impl ClipboardBackend for GuardAwareClipboardBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, nndesk_infrastructure::error::InfraError> {
+        Ok(Some(ClipboardPayload::Text("during-write-window".to_owned())))
+    }
+
+    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), nndesk_infrastructure::error::InfraError> {
+        Ok(())
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<PathBuf>, nndesk_infrastructure::error::InfraError> {
+        Ok(self.files.clone())
+    }
+
+    fn is_virtual_clipboard_origin(&self) -> bool {
+        system_clipboard_has_virtual_origin_marker()
+    }
+}
+
+#[tokio::test]
+async fn write_guard_makes_clipboard_poll_skip_without_reading_payload_or_files() {
+    let backend = Arc::new(GuardAwareClipboardBackend {
+        files: vec![PathBuf::from("/tmp/guard-window-file.txt")],
+    });
+    let port = SystemClipboardPort::with_backend(backend);
+
+    let guard = VirtualClipboardWriteGuard::enter();
+    assert!(system_clipboard_has_virtual_origin_marker());
+    assert!(port.poll_changed_files().expect("poll files in guard").is_none());
+    assert!(port.poll_changed().await.expect("poll text in guard").is_none());
+    drop(guard);
+}
+
+#[test]
+fn mac_pasteboard_cancel_inflight_keeps_stage_until_cleanup_active() {
+    let dir = tempdir().expect("tempdir");
+    let stage_root = dir.path().join("mac-pb-stage");
+    let cache = PasteboardPromiseStageCache::new(stage_root.clone());
+    let blob_a = b"asset-bytes".to_vec();
+    let blob_b = b"cancel-order".to_vec();
+    let src = CountingMemorySource::new(vec![blob_a.clone(), blob_b.clone()]);
+    let entries = sample_promise_tree_entries(blob_a.len(), blob_b.len());
+    cache
+        .install_offer(777, vec!["bundle".to_owned(), "readme.txt".to_owned()], entries, src)
+        .expect("install offer");
+    let staged = cache.fulfill_offer(777).expect("fulfill");
+    let offer_dir = staged[0].parent().expect("offer dir").to_path_buf();
+    assert!(offer_dir.exists());
+
+    cache.cancel_inflight();
+    assert!(offer_dir.exists(), "取消在途拉流阶段不得提前删除暂存目录");
+    assert!(matches!(
+        cache.fulfill_offer(777),
+        Err(VirtualFileError::Cancelled { .. })
+    ));
+
+    cache.cleanup_active();
+    assert!(!offer_dir.exists(), "cleanup_active 后才删除暂存目录");
 }
 
 #[test]

@@ -15,10 +15,29 @@ use std::{
 };
 
 pub use crate::platform::virtual_file_source::promise_cache::{
-    MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_ORIGIN_UTI, MAC_PASTEBOARD_TRANSIENT_UTI,
-    PasteboardPromiseStageCache, PasteboardPromiseTreeEntry as MacPasteboardTreeEntry,
+    MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE, MAC_PASTEBOARD_ORIGIN_UTI,
+    MAC_PASTEBOARD_TRANSIENT_UTI, PasteboardPromiseStageCache,
+    PasteboardPromiseTreeEntry as MacPasteboardTreeEntry,
 };
-use crate::{error::InfraError, platform::virtual_file_source::VirtualFileChunkSource};
+use crate::{
+    error::InfraError,
+    platform::virtual_file_source::{VirtualClipboardWriteGuard, VirtualFileChunkSource},
+};
+
+/// 只读查询当前 macOS 系统粘贴板是否带本应用自有来源标记（新 UTI 或旧版兼容标记）。
+///
+/// 仅读取 `NSPasteboard` 类型列表元数据，不触发任何数据提供者；供轮询线程快速识别自回环。
+pub fn mac_pasteboard_has_origin_marker() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: 无入参只读 C 查询，内部使用 autoreleasepool 且不回调 Rust。
+        unsafe { ffi::nndesk_mac_pb_has_origin_marker() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 
 /// macOS `NSPasteboard` 延迟虚拟文件承诺会话管理器（线程安全 `Send + Sync`，主控端与被控端对称复用）。
 pub struct MacPasteboardPromiseManager {
@@ -53,6 +72,9 @@ impl MacPasteboardPromiseManager {
         entries: Vec<MacPasteboardTreeEntry>,
         source: Arc<dyn VirtualFileChunkSource>,
     ) -> Result<Option<u64>, InfraError> {
+        // 覆盖“撤回旧 provider/清空粘贴板 -> 写入新承诺 -> 登记新 changeCount”完整窗口，
+        // 使并发轮询线程在系统写入完成前直接跳过，避免半挂载状态被误判为用户复制。
+        let _write_guard = VirtualClipboardWriteGuard::enter();
         self.withdraw();
         let top_count = self
             .cache
@@ -77,6 +99,11 @@ impl MacPasteboardPromiseManager {
                 )
             };
             if handle.is_null() {
+                if new_cc > 0 {
+                    crate::platform::virtual_file_source::record_virtual_clipboard_sequence(
+                        new_cc as u64,
+                    );
+                }
                 self.cache.withdraw_current();
                 return Err(InfraError::Clipboard {
                     reason: "挂载 macOS NSPasteboard 延迟文件承诺失败".to_owned(),
@@ -97,7 +124,12 @@ impl MacPasteboardPromiseManager {
     }
 
     /// 撤回当前挂载的延迟文件承诺（若粘贴板尚未被用户新复制覆盖则清空）并清理该批次暂存文件。
+    ///
+    /// 顺序约束：全程持有写入守卫；先取消在途拉流，再由 Objective-C 侧先撤回 provider 再清空
+    /// 粘贴板标记并登记清空后的序列号，最后才删除暂存目录，避免访达粘贴进行中目录被提前删除，
+    /// 也确保并发轮询在整个撤回窗口内判定为自身操作。
     pub fn withdraw(&self) {
+        let _write_guard = VirtualClipboardWriteGuard::enter();
         let prev_handle = {
             let mut guard = self.provider_raw.lock().unwrap_or_else(|p| p.into_inner());
             let raw = *guard;
@@ -105,7 +137,7 @@ impl MacPasteboardPromiseManager {
             raw
         };
         let expected_cc = self.cache.own_change_count();
-        self.cache.withdraw_current();
+        self.cache.cancel_inflight();
 
         #[cfg(target_os = "macos")]
         if prev_handle != 0 {
@@ -126,6 +158,7 @@ impl MacPasteboardPromiseManager {
         {
             let _ = (prev_handle, expected_cc);
         }
+        self.cache.cleanup_active();
     }
 
     /// 会话关闭时撤回系统粘贴板承诺并递归清理全部暂存目录。
@@ -204,6 +237,9 @@ mod ffi {
             provider_handle: *mut c_void,
             expected_change_count: i64,
         ) -> i64;
+
+        /// 只读检查当前粘贴板是否包含本应用自有来源标记（新合法 UTI 或旧版兼容标记）。
+        pub(super) fn nndesk_mac_pb_has_origin_marker() -> i32;
 
         /// 读取宿主机粘贴板中的本地真实文件路径列表（命中本机承诺或 `TransientType` 时跳过）。
         pub(super) fn nndesk_mac_pb_read_local_file_paths(

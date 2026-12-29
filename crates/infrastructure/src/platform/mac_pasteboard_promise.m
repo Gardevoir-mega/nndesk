@@ -33,6 +33,8 @@ typedef void (*NNDeskPromiseReleaseCtxFn)(void *rust_ctx);
 static NSPasteboardType const kNNDeskTransientType = @"org.nspasteboard.TransientType";
 static NSPasteboardType const kNNDeskOriginType =
     @"com.kongweiguang.nndesk.virtual-clipboard-origin";
+/// 旧版本写入的非标准来源标记，仅用于读取兼容，绝不再写入（AppKit 可能拒绝非合法 UTI）。
+static NSPasteboardType const kNNDeskLegacyOriginType = @"NNDeskVirtualClipboardOrigin";
 
 @interface NNDeskPasteboardPromiseProvider : NSObject <NSPasteboardItemDataProvider> {
   uint64_t _offerId;
@@ -245,7 +247,9 @@ void *nndesk_mac_pb_promise_mount(
       newChangeCount = (int64_t)[pb changeCount];
       retainedHandle = (__bridge_retained void *)provider;
     } else {
-      // 挂载失败同样打断强引用环，确保离开作用域即 `-dealloc` 释放 Rust 上下文。
+      // 挂载失败同样打断强引用环，确保离开作用域即 `-dealloc` 释放 Rust 上下文；
+      // 同时回传 `clearContents` 后的新 `changeCount`，让 Rust 登记自有序号，避免失败清空被误判为用户清空剪贴板。
+      newChangeCount = (int64_t)[pb changeCount];
       [provider withdraw];
     }
   });
@@ -277,6 +281,26 @@ int64_t nndesk_mac_pb_promise_withdraw(
     }
   });
   return afterClearCount;
+}
+
+/// 只读查询当前系统粘贴板是否带本应用自有来源标记（新合法 UTI 或旧版兼容标记）。
+///
+/// 约束：只读取 `changeCount` 与类型列表元数据；严禁调用 `dataForType:` / `stringForType:` /
+/// `readObjectsForClasses:`，也不得 `dispatch_sync` 主线程（轮询线程调用时主线程可能停在
+/// `provideDataForType:` 的 RunLoop 泵送循环中）。
+int nndesk_mac_pb_has_origin_marker(void) {
+  @autoreleasepool {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    if (pb == nil) {
+      return 0;
+    }
+    (void)[pb changeCount];
+    NSPasteboardType marker = [pb availableTypeFromArray:@[
+      kNNDeskOriginType,
+      kNNDeskLegacyOriginType,
+    ]];
+    return marker != nil ? 1 : 0;
+  }
 }
 
 /// 读取宿主机 `NSPasteboard.generalPasteboard` 中的本地文件列表（以 `\n` 分隔的 UTF-8 路径）；
