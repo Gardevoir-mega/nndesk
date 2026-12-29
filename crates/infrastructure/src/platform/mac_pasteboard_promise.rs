@@ -1,10 +1,11 @@
-//! macOS 访达（Finder）`NSPasteboardItemDataProvider` 延迟虚拟文件承诺管理器与本地文件剪贴板读取器。
+//! macOS 访达（Finder）`NSPasteboardItemDataProvider` 延迟虚拟文件承诺管理器与剪贴板文件 URL 数组读取器。
 //!
 //! 设计架构：
 //! - 跨平台缓存与防回环核心由 `virtual_file_source::promise_cache::PasteboardPromiseStageCache` 统一实现
 //!   （同 `offer_id` 缓存二次秒贴、`org.nspasteboard.TransientType` 瞬态豁免、`changeCount` 自回环抑制、会话结束递归清理）；
 //! - 在 `#[cfg(target_os = "macos")]` 下经 C ABI 驱动 `mac_pasteboard_promise.m` 中的 `NNDeskPasteboardPromiseProvider`
 //!   向 `NSPasteboard.generalPasteboard` 注册延迟 `public.file-url` 承诺，并在撤回/析构时安全释放；
+//! - 通过只读来源探测与 malloc 数组 FFI 读取系统粘贴板文件/文件夹 URL，无固定长度缓冲区或分隔符拼接；
 //! - 在非 macOS 平台上保持完整类型签名可用，非纯状态操作诚实返回 `InfraError::Unsupported`。
 //!
 //! @author kongweiguang
@@ -86,10 +87,7 @@ pub fn read_mac_pasteboard_file_urls() -> Result<Vec<PathBuf>, InfraError> {
             unsafe { ffi::nndesk_mac_pb_free_file_urls(raw_paths, count) };
         }
         if truncated {
-            tracing::warn!(
-                max_count,
-                "macOS 剪贴板文件列表超过上限，已截断超出部分"
-            );
+            tracing::warn!(max_count, "macOS 剪贴板文件列表超过上限，已截断超出部分");
         }
         if skipped > 0 {
             tracing::warn!(
@@ -212,6 +210,21 @@ pub fn macos_pasteboard_test_set_file_urls(
     } else {
         Err(InfraError::Clipboard {
             reason: format!("写入测试粘贴板内容失败（状态码 {status}）"),
+        })
+    }
+}
+
+/// 测试辅助：构造只声明 legacy `NSFilesPromisePboardType` 的旧式系统粘贴板。
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn macos_pasteboard_test_set_legacy_promise_pasteboard() -> Result<(), InfraError> {
+    // SAFETY: 无入参测试辅助函数，内部在 autoreleasepool 中操作 generalPasteboard。
+    let status = unsafe { ffi::nndesk_mac_pb_test_set_legacy_promise_pasteboard() };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(InfraError::Clipboard {
+            reason: format!("写入 legacy promise 测试粘贴板失败（状态码 {status}）"),
         })
     }
 }
@@ -352,38 +365,6 @@ impl Drop for MacPasteboardPromiseManager {
     }
 }
 
-/// 读取 macOS `NSPasteboard` 中用户本地复制的真实文件路径列表（自动跳过本机延迟承诺与 `TransientType`）。
-pub fn read_mac_pasteboard_local_files(skip_own_change_count: i64) -> Vec<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut buf = vec![0u8; 64 * 1024];
-        // SAFETY: `buf` 提供连续可写内存与准确长度上限。
-        let len = unsafe {
-            ffi::nndesk_mac_pb_read_local_file_paths(
-                skip_own_change_count,
-                buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-                buf.len(),
-            )
-        };
-        if len == 0 || len >= buf.len() {
-            return Vec::new();
-        }
-        let Ok(joined) = std::str::from_utf8(&buf[..len]) else {
-            return Vec::new();
-        };
-        joined
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(PathBuf::from)
-            .collect()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = skip_own_change_count;
-        Vec::new()
-    }
-}
-
 #[cfg(target_os = "macos")]
 mod ffi {
     use std::{
@@ -430,7 +411,7 @@ mod ffi {
         /// 释放 `nndesk_mac_pb_read_file_urls` 返回的 malloc 路径数组。
         pub(super) fn nndesk_mac_pb_free_file_urls(paths: *mut *mut c_char, count: usize);
 
-        /// 测试辅助：向系统粘贴板写入文件 URL 条目（可选 legacy promise 与自有来源标记）。
+        /// 测试辅助：向系统粘贴板写入文件 URL 条目（可追加无法解析条目与自有来源标记）。
         pub(super) fn nndesk_mac_pb_test_set_file_urls(
             count: usize,
             paths: *const *const c_char,
@@ -438,12 +419,8 @@ mod ffi {
             with_origin_marker: bool,
         ) -> i32;
 
-        /// 读取宿主机粘贴板中的本地真实文件路径列表（命中本机承诺或 `TransientType` 时跳过）。
-        pub(super) fn nndesk_mac_pb_read_local_file_paths(
-            skip_own_change_count: i64,
-            out_buf: *mut c_char,
-            out_cap: usize,
-        ) -> usize;
+        /// 测试辅助：构造只声明 legacy `NSFilesPromisePboardType`、无真实文件 URL 的旧式粘贴板。
+        pub(super) fn nndesk_mac_pb_test_set_legacy_promise_pasteboard() -> i32;
     }
 
     /// 供 Objective-C `provideDataForType:` 在后台线程回调兑现第 `item_index` 个顶层承诺路径。

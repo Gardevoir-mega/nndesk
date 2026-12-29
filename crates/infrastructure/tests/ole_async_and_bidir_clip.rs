@@ -28,8 +28,8 @@ use nndesk_infrastructure::platform::{
         VirtualFileError, VirtualSeekOrigin, WIN_VIRTUAL_CLIPBOARD_ORIGIN_FORMAT,
         is_own_virtual_clipboard_sequence, is_virtual_clipboard_origin_format,
         promise_cache::{
-            MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE, MAC_PASTEBOARD_ORIGIN_UTI,
-            MAC_PASTEBOARD_TRANSIENT_UTI, PasteboardPromiseStageCache,
+            MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE,
+            MAC_PASTEBOARD_ORIGIN_UTI, MAC_PASTEBOARD_TRANSIENT_UTI, PasteboardPromiseStageCache,
         },
     },
     win_virtual_file_drop::system_clipboard_has_virtual_origin_marker,
@@ -180,7 +180,7 @@ fn mac_pasteboard_objc_and_rust_origin_utis_stay_in_sync() {
         .expect("nndesk_mac_pb_has_origin_marker definition")
         .1;
     let probe_body = probe_fn
-        .split_once("/// 读取宿主机")
+        .split_once("/// 逐项读取")
         .map(|(body, _)| body)
         .unwrap_or(probe_fn);
     assert!(probe_body.contains("kNNDeskOriginType"));
@@ -207,15 +207,17 @@ struct GuardAwareClipboardBackend {
 }
 
 impl ClipboardBackend for GuardAwareClipboardBackend {
-    fn read_raw(&self) -> Result<Option<ClipboardPayload>, nndesk_infrastructure::error::InfraError> {
-        Ok(Some(ClipboardPayload::Text("during-write-window".to_owned())))
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(Some(ClipboardPayload::Text(
+            "during-write-window".to_owned(),
+        )))
     }
 
-    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), nndesk_infrastructure::error::InfraError> {
+    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), InfraError> {
         Ok(())
     }
 
-    fn read_files_raw(&self) -> Result<Vec<PathBuf>, nndesk_infrastructure::error::InfraError> {
+    fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
         Ok(self.files.clone())
     }
 
@@ -233,8 +235,17 @@ async fn write_guard_makes_clipboard_poll_skip_without_reading_payload_or_files(
 
     let guard = VirtualClipboardWriteGuard::enter();
     assert!(system_clipboard_has_virtual_origin_marker());
-    assert!(port.poll_changed_files().expect("poll files in guard").is_none());
-    assert!(port.poll_changed().await.expect("poll text in guard").is_none());
+    assert!(
+        port.poll_changed_files()
+            .expect("poll files in guard")
+            .is_none()
+    );
+    assert!(
+        port.poll_changed()
+            .await
+            .expect("poll text in guard")
+            .is_none()
+    );
     drop(guard);
 }
 
@@ -345,11 +356,7 @@ fn read_failure_does_not_advance_files_cursor_and_retries_after_recovery() {
     assert!(port.poll_changed_files_since(&mut cursor).is_err());
     assert_eq!(cursor, Some(1), "读取失败不得推进轮询游标");
 
-    backend
-        .files
-        .lock()
-        .expect("flaky files lock")
-        .replace(vec![PathBuf::from("/tmp/second.txt")]);
+    *backend.files.lock().expect("flaky files lock") = vec![PathBuf::from("/tmp/second.txt")];
     backend.fail.store(false, Ordering::SeqCst);
     let retried = port
         .poll_changed_files_since(&mut cursor)
@@ -366,7 +373,7 @@ fn mac_pasteboard_reads_file_and_directory_urls_and_skips_own_marker_and_legacy_
         clipboard_files::read_system_clipboard_files,
         mac_pasteboard_promise::{
             mac_pasteboard_has_origin_marker, macos_pasteboard_test_set_file_urls,
-            read_mac_pasteboard_file_urls,
+            macos_pasteboard_test_set_legacy_promise_pasteboard, read_mac_pasteboard_file_urls,
         },
     };
 
@@ -407,20 +414,36 @@ fn mac_pasteboard_reads_file_and_directory_urls_and_skips_own_marker_and_legacy_
     assert_eq!(actual, expected);
 
     // 含自有来源标记：只读 UTI 探测命中，系统文件读取入口整批跳过并返回空。
-    macos_pasteboard_test_set_file_urls(&[file.clone()], false, true)
+    macos_pasteboard_test_set_file_urls(std::slice::from_ref(&file), false, true)
         .expect("write own origin marker");
     assert!(mac_pasteboard_has_origin_marker());
-    assert!(read_system_clipboard_files().expect("read marked").is_empty());
-    assert!(read_mac_pasteboard_file_urls().expect("read marked").is_empty());
+    assert!(
+        read_system_clipboard_files()
+            .expect("read marked")
+            .is_empty()
+    );
+    assert!(
+        read_mac_pasteboard_file_urls()
+            .expect("read marked")
+            .is_empty()
+    );
 
-    // 仅提供 NSFilesPromisePboardType 的条目无法物化，跳过该项但不影响同一批真实 URL。
-    macos_pasteboard_test_set_file_urls(&[file.clone()], true, false)
-        .expect("write promise + file URL");
-    let filtered = read_mac_pasteboard_file_urls().expect("read promise batch");
+    // 同批存在无法解析为文件 URL 的条目时，跳过该项但不影响有效文件 URL。
+    macos_pasteboard_test_set_file_urls(std::slice::from_ref(&file), true, false)
+        .expect("write invalid item + file URL");
+    let filtered = read_mac_pasteboard_file_urls().expect("read mixed batch");
     assert_eq!(filtered.len(), 1);
     assert_eq!(
         fs::canonicalize(&filtered[0]).expect("canonicalize filtered path"),
         fs::canonicalize(&file).expect("canonicalize expected file")
+    );
+
+    // 只声明 legacy NSFilesPromisePboardType、无真实文件 URL 的旧式粘贴板应返回空列表而非报错。
+    macos_pasteboard_test_set_legacy_promise_pasteboard().expect("write legacy promise pasteboard");
+    assert!(
+        read_mac_pasteboard_file_urls()
+            .expect("read legacy promise pasteboard")
+            .is_empty()
     );
 
     macos_pasteboard_test_set_file_urls(&[], false, false).expect("clear test pasteboard");
@@ -436,7 +459,12 @@ fn mac_pasteboard_cancel_inflight_keeps_stage_until_cleanup_active() {
     let src = CountingMemorySource::new(vec![blob_a.clone(), blob_b.clone()]);
     let entries = sample_promise_tree_entries(blob_a.len(), blob_b.len());
     cache
-        .install_offer(777, vec!["bundle".to_owned(), "readme.txt".to_owned()], entries, src)
+        .install_offer(
+            777,
+            vec!["bundle".to_owned(), "readme.txt".to_owned()],
+            entries,
+            src,
+        )
         .expect("install offer");
     let staged = cache.fulfill_offer(777).expect("fulfill");
     let offer_dir = staged[0].parent().expect("offer dir").to_path_buf();
