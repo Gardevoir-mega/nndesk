@@ -19,7 +19,6 @@ use nndesk_infrastructure::platform::virtual_file_source::{
     VirtualFileChunkSource, VirtualFileDescriptor,
 };
 use nndesk_protocol::OfferedRemoteFile;
-use nndesk_ui::OfferedRemoteFilesSummary;
 
 pub(crate) type ClipboardPlacedSeqHook = Box<dyn FnOnce(Option<u64>) + Send + 'static>;
 
@@ -370,122 +369,6 @@ impl crate::session_bridge::DesktopSessionBridge {
                     Ordering::Acquire,
                 );
             }
-        }
-    }
-
-    /// 读取当前会话缓存的远端剪贴板供给文件轻量摘要（供会话顶缘胶囊渲染）。
-    pub(crate) fn offered_remote_files_summary_impl(&self) -> Option<OfferedRemoteFilesSummary> {
-        let guard = self
-            .session
-            .offered_remote_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let (offer_id, files) = guard.as_ref()?;
-        let (descriptors, _) = super::build_virtual_descriptors(files.clone());
-        let first = descriptors.first()?;
-        let total_bytes = descriptors
-            .iter()
-            .fold(0_u64, |acc, d| acc.saturating_add(d.size));
-        Some(OfferedRemoteFilesSummary {
-            offer_id: *offer_id,
-            file_count: descriptors.len(),
-            primary_file_name: first.name.clone(),
-            total_bytes,
-        })
-    }
-
-    /// 返回当前会话是否缓存有可按需拉流的远端剪贴板文件。
-    pub(crate) fn has_offered_remote_files_impl(&self) -> bool {
-        self.offered_remote_files_summary_impl().is_some()
-    }
-
-    /// 在独立 STA 线程非阻塞启动 Windows 原生 `DoDragDrop` 虚拟文件流式拖出（GPUI 主线程 0ms 返回）。
-    pub(crate) fn begin_virtual_file_drag_out_impl(&self) -> Result<(), String> {
-        {
-            let mut active = self
-                .session
-                .active_drag_out
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(ref existing) = *active
-                && !existing.is_finished()
-            {
-                return Ok(());
-            }
-            *active = None;
-        }
-        let offered = self
-            .session
-            .offered_remote_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|(_, files)| files.clone())
-            .unwrap_or_default();
-        let (descriptors, valid_offers) = super::build_virtual_descriptors(offered);
-        if descriptors.is_empty() {
-            return Err("当前无可供拖出的远端剪贴板文件".to_owned());
-        }
-        let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
-            super::Plane3VirtualFileChunkSource::for_session(&self.session, valid_offers),
-        );
-        let owner_tid = nndesk_infrastructure::current_os_thread_id();
-        let handle = nndesk_infrastructure::spawn_virtual_file_drag_out(
-            descriptors,
-            source,
-            owner_tid,
-            None,
-        )
-        .map_err(|err| format!("启动虚拟文件流式拖出失败：{err}"))?;
-        *self
-            .session
-            .active_drag_out
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(handle);
-        Ok(())
-    }
-
-    /// 用户显式点击「保存至下载」后（在后台线程池调用），将当前远端剪贴板文件流式落盘至本机下载目录并返回可读摘要。
-    pub(crate) fn save_offered_remote_files_impl(&self) -> Result<String, String> {
-        let offered = self
-            .session
-            .offered_remote_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|(_, files)| files.clone())
-            .unwrap_or_default();
-        let (descriptors, valid_offers) = super::build_virtual_descriptors(offered);
-        if descriptors.is_empty() {
-            return Err("当前远端剪贴板文件已过期或被清空".to_owned());
-        }
-        let dest_dir = dirs::download_dir()
-            .or_else(dirs::desktop_dir)
-            .ok_or_else(|| "无法定位本机下载或桌面目录".to_owned())?;
-        let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
-            super::Plane3VirtualFileChunkSource::for_session(&self.session, valid_offers),
-        );
-        let mut last_saved = None;
-        for (idx, desc) in descriptors.iter().enumerate() {
-            let path = nndesk_infrastructure::platform::mac_file_promise_drop::write_promised_file(
-                &dest_dir,
-                idx,
-                desc,
-                Arc::clone(&source),
-            )
-            .map_err(|err| format!("保存「{}」失败：{err}", desc.name))?;
-            last_saved = Some(path);
-        }
-        if descriptors.len() == 1
-            && let Some(saved_path) = last_saved
-        {
-            Ok(format!("已流式保存至 {}", saved_path.final_path.display()))
-        } else {
-            Ok(format!(
-                "已将 {} 个远端文件保存至 {}",
-                descriptors.len(),
-                dest_dir.display()
-            ))
         }
     }
 }

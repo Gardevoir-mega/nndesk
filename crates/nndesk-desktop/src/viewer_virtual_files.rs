@@ -330,6 +330,10 @@ pub fn clear_offered_remote_files(session: &LiveViewerSession) {
         .offered_remote_files
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = None;
+    *session
+        .offered_virtual_tree
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
     let prev_drag = session
         .active_drag_out
         .lock()
@@ -366,6 +370,10 @@ pub fn mount_offered_remote_files(
         .offered_remote_files
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some((offer_id, valid_offers.clone()));
+    *session
+        .offered_virtual_tree
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
     let count = descriptors.len();
     let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
         Plane3VirtualFileChunkSource::for_session(session, valid_offers),
@@ -385,7 +393,7 @@ pub fn mount_offered_remote_files(
 }
 
 /// 收到被控端新版 `ClipboardVirtualFilesOffer` 目录树后按会话归属令牌挂载至系统虚拟剪贴板（含空目录与 `8 MiB` 窗口按需拉流），
-/// 并同步刷新顶层普通文件摘要供会话顶缘胶囊拖出/保存继续兼容使用。
+/// 并缓存完整目录树描述符与窗口数据源，供会话顶缘胶囊摘要、拖出与整树保存使用（目录与空目录均计入摘要）。
 pub fn mount_offered_virtual_tree(
     session: &Arc<LiveViewerSession>,
     offer_id: u64,
@@ -395,12 +403,14 @@ pub fn mount_offered_virtual_tree(
         clear_offered_remote_files(session);
         return;
     }
-    let top_offers = crate::virtual_clip_bridge::top_level_offered_files(&entries);
     *session
         .offered_remote_files
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) =
-        (!top_offers.is_empty()).then_some((offer_id, top_offers));
+        .unwrap_or_else(|p| p.into_inner()) = None;
+    *session
+        .offered_virtual_tree
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
     let weak = Arc::downgrade(session);
     let provider: TransportProviderFn =
         Arc::new(move || weak.upgrade().and_then(|s| s.active_transport()));
@@ -424,7 +434,23 @@ pub fn mount_offered_virtual_tree(
         session.system_clipboard(),
     ) {
         Some(source) => {
+            let descriptors =
+                crate::virtual_clip_bridge::build_tree_virtual_descriptors(&entries).0;
+            if descriptors.is_empty() {
+                clear_offered_remote_files(session);
+                return;
+            }
             let file_count = source.file_count();
+            let source: Arc<dyn VirtualFileChunkSource> = source;
+            *session
+                .offered_virtual_tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) =
+                Some(crate::viewer_offered_tree::OfferedVirtualTreeOffer {
+                    offer_id,
+                    descriptors,
+                    source: Arc::clone(&source),
+                });
             let _ = register_viewer_clip_source(session, source, file_count);
         }
         None => {

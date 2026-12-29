@@ -38,6 +38,7 @@ pub mod ui_bridge;
 pub mod update_manager;
 pub mod viewer_clock_sync;
 pub mod viewer_force_relay;
+pub mod viewer_offered_tree;
 pub mod viewer_pumps;
 pub mod viewer_session;
 pub mod viewer_virtual_files;

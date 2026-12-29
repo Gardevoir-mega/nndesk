@@ -272,6 +272,10 @@ impl LiveViewerSession {
             .offered_remote_files
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .offered_virtual_tree
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// 按统一绝对截止时间停止全部主/副屏解码线程、收发循环并优雅关闭底层 Iroh 传输连接；
@@ -309,6 +313,10 @@ impl LiveViewerSession {
             .clear();
         *self
             .offered_remote_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .offered_virtual_tree
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
         self.orchestrator.disconnect(reason, deadline).await

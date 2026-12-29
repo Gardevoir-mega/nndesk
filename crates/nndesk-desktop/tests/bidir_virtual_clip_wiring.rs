@@ -20,9 +20,10 @@ use nndesk_application::{
 };
 use nndesk_desktop::{
     host_net_diag::HOST_EXT_FEATURE_BITS,
+    viewer_offered_tree::summarize_offered_tree,
     virtual_clip_bridge::{
         WindowedVirtualFileChunkSource, build_tree_virtual_descriptors,
-        handle_viewer_virtual_file_stream, is_interactive_desktop_session, top_level_offered_files,
+        handle_viewer_virtual_file_stream, is_interactive_desktop_session,
     },
 };
 use nndesk_domain::{EndpointIdentity, TransferId};
@@ -333,9 +334,11 @@ fn tree_descriptor_mapping_preserves_empty_dirs_and_filters_traversal() {
         Some("C:/work/readme.md")
     );
 
-    let top = top_level_offered_files(&entries);
-    assert_eq!(top.len(), 1);
-    assert_eq!(top[0].file_name, "readme.md");
+    let summary = summarize_offered_tree(42, &descs).expect("tree summary");
+    assert_eq!(summary.offer_id, 42);
+    assert_eq!(summary.file_count, 2, "顶层目录与顶层文件均计入摘要");
+    assert_eq!(summary.primary_file_name, "project");
+    assert_eq!(summary.total_bytes, 2048 + 512);
 }
 
 /// 验证主控端 `VirtualClipboardShelf` + `handle_viewer_virtual_file_stream` 与 `WindowedVirtualFileChunkSource`

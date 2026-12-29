@@ -193,6 +193,9 @@ pub struct LiveViewerSession {
     /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要，否则 `A → B → A` 的第二次 `A` 会被误判为已发送。
     pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) offered_remote_files: Mutex<Option<(u64, Vec<OfferedRemoteFile>)>>,
+    /// 目录树虚拟文件 offer 会话缓存（含目录与空目录描述符、窗口拉流数据源），供顶缘胶囊摘要、拖出与整树保存使用。
+    pub(crate) offered_virtual_tree:
+        Mutex<Option<crate::viewer_offered_tree::OfferedVirtualTreeOffer>>,
     pub(crate) uac_warning: AtomicBool,
     pub(crate) actual_width: AtomicU32,
     pub(crate) actual_height: AtomicU32,
@@ -351,6 +354,7 @@ impl LiveViewerSession {
             clipboard_send_arbiter: Arc::new(AsyncMutex::new(())),
             clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard::new(),
             offered_remote_files: Mutex::new(None),
+            offered_virtual_tree: Mutex::new(None),
             uac_warning: AtomicBool::new(false),
             actual_width: AtomicU32::new(0),
             actual_height: AtomicU32::new(0),

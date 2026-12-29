@@ -35,7 +35,7 @@ use nndesk_infrastructure::platform::virtual_file_source::{
     DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileDescriptor,
     VirtualFileError,
 };
-use nndesk_protocol::{BulkFrame, FileTransferFrame, OfferedRemoteFile, VirtualClipboardTreeEntry};
+use nndesk_protocol::{BulkFrame, FileTransferFrame, VirtualClipboardTreeEntry};
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -125,19 +125,6 @@ pub fn build_tree_virtual_descriptors(
         }));
     }
     (descriptors, files)
-}
-
-/// 提取目录树中的顶层普通文件，供会话顶缘胶囊沿用既有 `DownloadRequest` 拖出/保存路径。
-pub fn top_level_offered_files(entries: &[VirtualClipboardTreeEntry]) -> Vec<OfferedRemoteFile> {
-    entries
-        .iter()
-        .filter(|e| !e.is_dir && !e.relative_path.contains('/'))
-        .map(|e| OfferedRemoteFile {
-            file_name: e.relative_path.clone(),
-            remote_path: e.remote_path.clone(),
-            size_bytes: e.size_bytes,
-        })
-        .collect()
 }
 
 /// 将应用层窗口流错误映射为虚拟文件错误（取消语义优先保持为 `Cancelled`）。
