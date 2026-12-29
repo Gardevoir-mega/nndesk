@@ -1,0 +1,99 @@
+# @author kongweiguang
+name: NNDesk Windows Installer Test
+
+on:
+  push:
+    branches:
+      - pr/macos-pasteboard-uti
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-installer-test:
+    name: Windows Installer Test (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add x86_64-pc-windows-msvc
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-installer-test-x86_64-pc-windows-msvc
+
+      - name: Export optional compile-time updater public key
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEY="$(printf '%s' "$UPDATE_PUBLIC_KEY_BASE64" | tr -d '\r\n ')"
+          if [[ -n "$KEY" ]]; then
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64=$KEY" >> "$GITHUB_ENV"
+          else
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64 repository variable is not configured; building with updater disabled."
+          fi
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p nndesk-desktop -p nndesk-host
+
+      - name: Resolve workspace version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if ($null -eq $match) {
+            throw 'Unable to read workspace version from Cargo.toml'
+          }
+          $version = $match.Matches[0].Groups[1].Value
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid workspace version: $version"
+          }
+          echo "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          Write-Host "Workspace version: $version"
+
+      - name: Install pinned Inno Setup 6 on Windows
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Package Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File scripts/package-windows-installer.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -Target 'x86_64-pc-windows-msvc' `
+            -OutputDirectory 'dist'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = "dist/nnDesk-v$env:RELEASE_VERSION-windows-x86_64-setup.exe"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Expected Windows installer was not produced: $installer"
+          }
+          Get-Item -LiteralPath $installer | ForEach-Object {
+            Write-Host "Windows installer test artifact: $($_.FullName) ($($_.Length) bytes)"
+          }
+
+      - name: Upload Windows installer test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-test
+          path: dist/*.exe
+          if-no-files-found: error
