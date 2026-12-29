@@ -560,6 +560,10 @@ pub(crate) async fn start_viewer_pipelines(
                                 let message =
                                     snapshot.to_control_message_for_peer(&ext_for_msg, false);
                                 if message.is_none() {
+                                    tracing::warn!(
+                                        raw_count = paths.len(),
+                                        "主控端剪贴板文件均不可读取或未通过安全策略，已跳过本轮"
+                                    );
                                     sh.revoke_offer(offer_id);
                                 }
                                 (cursor, message.map(|msg| (offer_id, msg)), false)

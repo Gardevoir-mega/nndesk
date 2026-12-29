@@ -40,6 +40,16 @@
   <string>nnDesk 需要系统自动化权限以响应您授权的远程锁屏、注销或重启控制操作。</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>nnDesk 需要局域网访问权限以发现附近设备并建立低延迟直连。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>nnDesk 需要访问桌面文件夹权限，以便在您授权的剪贴板同步中将桌面上的文件或文件夹复制到远程会话。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>nnDesk 需要访问文稿文件夹权限，以便在您授权的剪贴板同步中将文稿中的文件或文件夹复制到远程会话。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>nnDesk 需要访问下载文件夹权限，以便在您授权的剪贴板同步中将下载的文件或文件夹复制到远程会话。</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>nnDesk 需要访问网络卷文件夹权限，以便在您授权的剪贴板同步中读取网络卷上的文件或文件夹。</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>nnDesk 需要访问可移除宗卷文件夹权限，以便在您授权的剪贴板同步中读取外接磁盘上的文件或文件夹。</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_nndesk._udp</string>

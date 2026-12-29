@@ -392,6 +392,12 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 };
                                 // 慢速规范化、敏感黑名单过滤与 1.5s 目录树枚举全部在 `ClipGate` 锁外完成。
                                 let prepared_paths = fg.prepare_clipboard_offered_files(&raw);
+                                if prepared_paths.is_empty() && !raw.is_empty() {
+                                    tracing::warn!(
+                                        raw_count = raw.len(),
+                                        "桌面被控端剪贴板文件均不可读取或未通过安全策略，已跳过本轮"
+                                    );
+                                }
                                 let prepared_offer = (!prepared_paths.is_empty())
                                     .then(|| sh.prepare_offer_paths(&prepared_paths));
                                 let live_ok = !cancel_bg.is_cancelled()

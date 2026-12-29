@@ -102,12 +102,76 @@ pub fn read_mac_pasteboard_file_urls() -> Result<Vec<PathBuf>, InfraError> {
                 reason: format!("读取 macOS NSPasteboard 文件列表失败（状态码 {status}）"),
             });
         }
-        Ok(paths)
+        Ok(filter_macos_clipboard_paths(paths))
     }
     #[cfg(not(target_os = "macos"))]
     {
         Ok(Vec::new())
     }
+}
+
+/// 过滤 macOS 剪贴板读取到的路径：跳过符号链接、未下载 iCloud 占位文件、缺失/不可读目录并输出告警。
+#[cfg(target_os = "macos")]
+fn filter_macos_clipboard_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut filtered = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file_name = path.file_name().and_then(|name| name.to_str());
+        if file_name.is_some_and(|name| name.starts_with('.') && name.ends_with(".icloud")) {
+            tracing::warn!(
+                path = %path.display(),
+                "macOS 剪贴板路径为未下载 iCloud 占位文件，已跳过"
+            );
+            continue;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "macOS 剪贴板路径为符号链接，已跳过"
+                    );
+                    continue;
+                }
+                if meta.is_dir()
+                    && let Err(error) = std::fs::read_dir(&path)
+                {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "macOS 剪贴板文件夹不可读取（可能缺少 TCC 文件夹权限），已跳过"
+                    );
+                    continue;
+                }
+                filtered.push(path);
+            }
+            Err(error) => {
+                if let Some(placeholder) = macos_icloud_placeholder_path(&path)
+                    && std::fs::symlink_metadata(&placeholder).is_ok()
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        placeholder = %placeholder.display(),
+                        "macOS 剪贴板文件为未下载 iCloud 占位文件，已跳过"
+                    );
+                } else {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "macOS 剪贴板路径无法读取或不存在，已跳过"
+                    );
+                }
+            }
+        }
+    }
+    filtered
+}
+
+/// 推导可见 iCloud 文件路径对应的 `.<name>.icloud` 隐藏占位文件名。
+#[cfg(target_os = "macos")]
+fn macos_icloud_placeholder_path(path: &std::path::Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    Some(parent.join(format!(".{name}.icloud")))
 }
 
 /// 测试辅助：写入/清空系统粘贴板文件 URL 条目（仅用于验证 macOS 读取端集成行为）。

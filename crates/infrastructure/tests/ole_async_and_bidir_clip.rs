@@ -254,6 +254,9 @@ fn mac_pasteboard_array_reader_contract_avoids_fixed_buffer_and_main_hop() {
     assert!(body.contains("kNNDeskOriginType"));
     assert!(body.contains("kNNDeskLegacyOriginType"));
     assert!(body.contains("NSPasteboardTypeFileURL"));
+    assert!(body.contains("URLByResolvingAliasFileAtURL:"));
+    assert!(body.contains("NSURLFileResourceTypeSymbolicLink"));
+    assert!(body.contains("NSURLUbiquitousItemDownloadingStatusCurrent"));
     assert!(objc.contains("void nndesk_mac_pb_free_file_urls("));
     assert!(objc.contains("\"Apple files promise pasteboard type\""));
     for forbidden in [
@@ -267,6 +270,25 @@ fn mac_pasteboard_array_reader_contract_avoids_fixed_buffer_and_main_hop() {
         assert!(
             !body.contains(forbidden),
             "macOS 数组文件读取实现不得包含 {forbidden}"
+        );
+    }
+}
+
+/// macOS TCC 受保护目录（桌面/文稿/下载/网络卷/外接卷）的用途说明必须存在于 Info.plist，
+/// 否则应用访问对应文件夹时会被系统直接拒绝且不会弹出授权提示。
+#[test]
+fn macos_info_plist_declares_file_provider_usage_descriptions() {
+    let plist = include_str!("../../../resources/macos/Info.plist");
+    for key in [
+        "NSDesktopFolderUsageDescription",
+        "NSDocumentsFolderUsageDescription",
+        "NSDownloadsFolderUsageDescription",
+        "NSNetworkVolumesUsageDescription",
+        "NSRemovableVolumesUsageDescription",
+    ] {
+        assert!(
+            plist.contains(&format!("<key>{key}</key>")),
+            "Info.plist 缺少 TCC 文件夹权限说明 {key}"
         );
     }
 }
@@ -340,8 +362,12 @@ fn read_failure_does_not_advance_files_cursor_and_retries_after_recovery() {
 #[cfg(target_os = "macos")]
 #[test]
 fn mac_pasteboard_reads_file_and_directory_urls_and_skips_own_marker_and_legacy_promise() {
-    use nndesk_infrastructure::platform::mac_pasteboard_promise::{
-        macos_pasteboard_test_set_file_urls, read_mac_pasteboard_file_urls,
+    use nndesk_infrastructure::platform::{
+        clipboard_files::read_system_clipboard_files,
+        mac_pasteboard_promise::{
+            mac_pasteboard_has_origin_marker, macos_pasteboard_test_set_file_urls,
+            read_mac_pasteboard_file_urls,
+        },
     };
 
     let dir = tempdir().expect("tempdir");
@@ -349,11 +375,27 @@ fn mac_pasteboard_reads_file_and_directory_urls_and_skips_own_marker_and_legacy_
     fs::create_dir(&folder).expect("create folder");
     let file = dir.path().join("note.txt");
     fs::write(&file, b"clipboard-file").expect("write file");
+    let symlink = dir.path().join("note-link.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, &symlink).expect("create symlink");
+    let icloud_placeholder = dir.path().join(".ghost.icloud");
+    fs::write(&icloud_placeholder, b"placeholder").expect("write icloud placeholder");
+    let missing = dir.path().join("missing.txt");
 
-    macos_pasteboard_test_set_file_urls(&[folder.clone(), file.clone()], false, false)
-        .expect("write folder and file URLs");
+    macos_pasteboard_test_set_file_urls(
+        &[
+            folder.clone(),
+            file.clone(),
+            symlink,
+            icloud_placeholder,
+            missing,
+        ],
+        false,
+        false,
+    )
+    .expect("write folder and file URLs");
     let read = read_mac_pasteboard_file_urls().expect("read file URLs");
-    assert_eq!(read.len(), 2);
+    assert_eq!(read.len(), 2, "软链/iCloud 占位/缺失路径必须被跳过");
     let actual: Vec<PathBuf> = read
         .iter()
         .map(|p| fs::canonicalize(p).expect("canonicalize read path"))
@@ -364,9 +406,11 @@ fn mac_pasteboard_reads_file_and_directory_urls_and_skips_own_marker_and_legacy_
         .collect();
     assert_eq!(actual, expected);
 
-    // 含自有来源标记：整个粘贴板条目均跳过，返回空。
+    // 含自有来源标记：只读 UTI 探测命中，系统文件读取入口整批跳过并返回空。
     macos_pasteboard_test_set_file_urls(&[file.clone()], false, true)
         .expect("write own origin marker");
+    assert!(mac_pasteboard_has_origin_marker());
+    assert!(read_system_clipboard_files().expect("read marked").is_empty());
     assert!(read_mac_pasteboard_file_urls().expect("read marked").is_empty());
 
     // 仅提供 NSFilesPromisePboardType 的条目无法物化，跳过该项但不影响同一批真实 URL。

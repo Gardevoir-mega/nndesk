@@ -314,6 +314,7 @@ int nndesk_mac_pb_has_origin_marker(void) {
 /// - 先按条目 `types` 过滤自有来源/瞬态/隐私标记，绝不在自有 promise 上触发 `stringForType:public.file-url`；
 /// - 只读取 `public.file-url` 字符串，不调用 `readObjectsForClasses:options:` 触发第三方文件承诺；
 /// - 仅提供 `NSFilesPromisePboardType` 而没有真实 URL 的条目跳过并计入 `out_skipped`，不使整批失败；
+/// - 解析 Finder 别名到目标 URL，跳过符号链接、未下载 iCloud 占位文件及缺失/不可读路径；
 /// - 返回 0 表示读取成功（含空列表），非 0 表示基础读取失败，由 Rust 侧返回错误且不推进游标。
 int32_t nndesk_mac_pb_read_file_urls(
     size_t max_count,
@@ -375,6 +376,43 @@ int32_t nndesk_mac_pb_read_file_urls(
               // 仅提供 NSFilesPromisePboardType 等未物化条目取不到真实 URL 时跳过当前项，不整批失败。
               skipped += 1;
               continue;
+            }
+            // Finder 别名解析为真实目标；普通文件/目录按文档原样返回，无法解析则跳过当前项。
+            NSError *resolveError = nil;
+            NSURL *resolvedURL =
+                [NSURL URLByResolvingAliasFileAtURL:url
+                                            options:NSURLBookmarkResolutionWithoutUI
+                                              error:&resolveError];
+            if (resolvedURL == nil) {
+              skipped += 1;
+              continue;
+            }
+            url = resolvedURL;
+            id resourceType = nil;
+            NSError *resourceError = nil;
+            if (![url getResourceValue:&resourceType
+                                forKey:NSURLFileResourceTypeKey
+                                 error:&resourceError] ||
+                resourceType == nil ||
+                [resourceType isEqualToString:NSURLFileResourceTypeSymbolicLink]) {
+              skipped += 1;
+              continue;
+            }
+            id isUbiquitous = nil;
+            if ([url getResourceValue:&isUbiquitous
+                                forKey:NSURLIsUbiquitousItemKey
+                                 error:NULL] &&
+                [isUbiquitous boolValue]) {
+              id downloadStatus = nil;
+              if ([url getResourceValue:&downloadStatus
+                                  forKey:NSURLUbiquitousItemDownloadingStatusKey
+                                   error:NULL] &&
+                  downloadStatus != nil &&
+                  ![downloadStatus
+                      isEqualToString:NSURLUbiquitousItemDownloadingStatusCurrent]) {
+                skipped += 1;
+                continue;
+              }
             }
             NSString *path = url.path;
             if (path == nil || path.length == 0) {
