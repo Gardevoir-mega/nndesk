@@ -39,6 +39,119 @@ pub fn mac_pasteboard_has_origin_marker() -> bool {
     }
 }
 
+/// 从 macOS 系统粘贴板读取本地文件/文件夹路径列表（支持空目录与目录 URL）。
+///
+/// 设计约束：
+/// - 在调用方剪贴板专用工作线程同步执行，不 hop 主线程；
+/// - 返回 `Result`，基础读取失败向上抛出以阻止上层推进轮询游标；单个未物化 promise 条目或非法路径跳过并告警；
+/// - 条数与 Windows 后端对齐，最多返回 `MAX_CLIPBOARD_FILES_COUNT` 个路径。
+pub fn read_mac_pasteboard_file_urls() -> Result<Vec<PathBuf>, InfraError> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+
+        let max_count = crate::platform::clipboard_files::MAX_CLIPBOARD_FILES_COUNT;
+        let mut raw_paths: *mut *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut count: usize = 0;
+        let mut skipped: usize = 0;
+        let mut truncated = false;
+        // SAFETY: 所有输出指针均为当前栈上有效可写内存；C 侧只分配数组与 NUL 结尾字符串，由下方配对释放。
+        let status = unsafe {
+            ffi::nndesk_mac_pb_read_file_urls(
+                max_count,
+                &mut raw_paths,
+                &mut count,
+                &mut skipped,
+                &mut truncated,
+            )
+        };
+        let mut paths = Vec::new();
+        if status == 0 && !raw_paths.is_null() {
+            for index in 0..count {
+                // SAFETY: 读取数组第 `index` 项指针，数组长度由 C 侧返回为 `count`。
+                let raw = unsafe { *raw_paths.add(index) };
+                if raw.is_null() {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                // SAFETY: `raw` 指向 C 侧 strdup 的 NUL 结尾字符串，释放前保持有效。
+                match unsafe { CStr::from_ptr(raw) }.to_str() {
+                    Ok(value) if !value.is_empty() => paths.push(PathBuf::from(value)),
+                    _ => skipped = skipped.saturating_add(1),
+                }
+            }
+        }
+        if !raw_paths.is_null() {
+            // SAFETY: 与 `nndesk_mac_pb_read_file_urls` 返回的 malloc 数组严格配对释放。
+            unsafe { ffi::nndesk_mac_pb_free_file_urls(raw_paths, count) };
+        }
+        if truncated {
+            tracing::warn!(
+                max_count,
+                "macOS 剪贴板文件列表超过上限，已截断超出部分"
+            );
+        }
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                "macOS 剪贴板包含未物化文件承诺或不可读条目，已跳过"
+            );
+        }
+        if status != 0 {
+            return Err(InfraError::Clipboard {
+                reason: format!("读取 macOS NSPasteboard 文件列表失败（状态码 {status}）"),
+            });
+        }
+        Ok(paths)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// 测试辅助：写入/清空系统粘贴板文件 URL 条目（仅用于验证 macOS 读取端集成行为）。
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn macos_pasteboard_test_set_file_urls(
+    paths: &[PathBuf],
+    include_promise_item: bool,
+    with_origin_marker: bool,
+) -> Result<(), InfraError> {
+    use std::ffi::CString;
+
+    let mut owned: Vec<CString> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = path.to_str().ok_or_else(|| InfraError::Clipboard {
+            reason: format!("测试路径不是合法 UTF-8：{}", path.display()),
+        })?;
+        owned.push(CString::new(raw).map_err(|_| InfraError::Clipboard {
+            reason: "测试路径包含 NUL，无法写入粘贴板".to_owned(),
+        })?);
+    }
+    let ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|p| p.as_ptr()).collect();
+    // SAFETY: 指针数组仅在本次 FFI 调用期间有效，C 侧只读取。
+    let status = unsafe {
+        ffi::nndesk_mac_pb_test_set_file_urls(
+            ptrs.len(),
+            if ptrs.is_empty() {
+                std::ptr::null()
+            } else {
+                ptrs.as_ptr()
+            },
+            include_promise_item,
+            with_origin_marker,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(InfraError::Clipboard {
+            reason: format!("写入测试粘贴板内容失败（状态码 {status}）"),
+        })
+    }
+}
+
 /// macOS `NSPasteboard` 延迟虚拟文件承诺会话管理器（线程安全 `Send + Sync`，主控端与被控端对称复用）。
 pub struct MacPasteboardPromiseManager {
     cache: Arc<PasteboardPromiseStageCache>,
@@ -240,6 +353,26 @@ mod ffi {
 
         /// 只读检查当前粘贴板是否包含本应用自有来源标记（新合法 UTI 或旧版兼容标记）。
         pub(super) fn nndesk_mac_pb_has_origin_marker() -> i32;
+
+        /// 读取系统粘贴板中已落地的 `public.file-url` 路径数组（malloc 分配，需配对释放）。
+        pub(super) fn nndesk_mac_pb_read_file_urls(
+            max_count: usize,
+            out_paths: *mut *mut *mut c_char,
+            out_count: *mut usize,
+            out_skipped: *mut usize,
+            out_truncated: *mut bool,
+        ) -> i32;
+
+        /// 释放 `nndesk_mac_pb_read_file_urls` 返回的 malloc 路径数组。
+        pub(super) fn nndesk_mac_pb_free_file_urls(paths: *mut *mut c_char, count: usize);
+
+        /// 测试辅助：向系统粘贴板写入文件 URL 条目（可选 legacy promise 与自有来源标记）。
+        pub(super) fn nndesk_mac_pb_test_set_file_urls(
+            count: usize,
+            paths: *const *const c_char,
+            include_promise_item: bool,
+            with_origin_marker: bool,
+        ) -> i32;
 
         /// 读取宿主机粘贴板中的本地真实文件路径列表（命中本机承诺或 `TransientType` 时跳过）。
         pub(super) fn nndesk_mac_pb_read_local_file_paths(

@@ -13,10 +13,14 @@ mod ole_async_support;
 use std::{
     fs,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use nndesk_application::ports::system::{ClipboardPayload, ClipboardPort};
+use nndesk_infrastructure::error::InfraError;
 use nndesk_infrastructure::platform::{
     clipboard::{ClipboardBackend, MemoryClipboardBackend, SystemClipboardPort},
     virtual_file_source::{
@@ -232,6 +236,150 @@ async fn write_guard_makes_clipboard_poll_skip_without_reading_payload_or_files(
     assert!(port.poll_changed_files().expect("poll files in guard").is_none());
     assert!(port.poll_changed().await.expect("poll text in guard").is_none());
     drop(guard);
+}
+
+/// macOS 数组读取接口源码契约：不得退回 64 KiB 固定缓冲或 `\n` 拼接，不得 hop 主线程或调用
+/// `readObjectsForClasses:` 触发第三方文件承诺。
+#[test]
+fn mac_pasteboard_array_reader_contract_avoids_fixed_buffer_and_main_hop() {
+    let objc = include_str!("../src/platform/mac_pasteboard_promise.m").replace("\r\n", "\n");
+    let reader = objc
+        .split_once("int32_t nndesk_mac_pb_read_file_urls(")
+        .expect("nndesk_mac_pb_read_file_urls definition")
+        .1;
+    let body = reader
+        .split_once("void nndesk_mac_pb_free_file_urls(")
+        .map(|(body, _)| body)
+        .unwrap_or(reader);
+    assert!(body.contains("kNNDeskOriginType"));
+    assert!(body.contains("kNNDeskLegacyOriginType"));
+    assert!(body.contains("NSPasteboardTypeFileURL"));
+    assert!(objc.contains("void nndesk_mac_pb_free_file_urls("));
+    assert!(objc.contains("\"Apple files promise pasteboard type\""));
+    for forbidden in [
+        "nndesk_mac_pb_run_on_main",
+        "readObjectsForClasses:",
+        "dispatch_sync",
+        "out_buf",
+        "out_cap",
+        "64 * 1024",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "macOS 数组文件读取实现不得包含 {forbidden}"
+        );
+    }
+}
+
+/// 读取失败后端：读取文件列表返回错误后，轮询游标必须保持原位，下一拍故障恢复后自动重试成功。
+struct FlakyReadBackend {
+    sequence: AtomicU64,
+    fail: AtomicBool,
+    files: Mutex<Vec<PathBuf>>,
+}
+
+impl ClipboardBackend for FlakyReadBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(&self, _payload: &ClipboardPayload) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.sequence.load(Ordering::SeqCst))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(InfraError::Clipboard {
+                reason: "模拟 macOS 剪贴板读取失败".to_owned(),
+            });
+        }
+        Ok(self.files.lock().expect("flaky files lock").clone())
+    }
+}
+
+#[test]
+fn read_failure_does_not_advance_files_cursor_and_retries_after_recovery() {
+    let backend = Arc::new(FlakyReadBackend {
+        sequence: AtomicU64::new(1),
+        fail: AtomicBool::new(false),
+        files: Mutex::new(vec![PathBuf::from("/tmp/first.txt")]),
+    });
+    let port = SystemClipboardPort::with_backend(backend.clone());
+    let mut cursor = None;
+
+    let first = port
+        .poll_changed_files_since(&mut cursor)
+        .expect("首拍读取成功")
+        .expect("首拍应输出文件");
+    assert_eq!(first, vec![PathBuf::from("/tmp/first.txt")]);
+    assert_eq!(cursor, Some(1));
+
+    backend.sequence.store(2, Ordering::SeqCst);
+    backend.fail.store(true, Ordering::SeqCst);
+    assert!(port.poll_changed_files_since(&mut cursor).is_err());
+    assert_eq!(cursor, Some(1), "读取失败不得推进轮询游标");
+
+    backend
+        .files
+        .lock()
+        .expect("flaky files lock")
+        .replace(vec![PathBuf::from("/tmp/second.txt")]);
+    backend.fail.store(false, Ordering::SeqCst);
+    let retried = port
+        .poll_changed_files_since(&mut cursor)
+        .expect("故障恢复后重试成功")
+        .expect("应输出新文件列表");
+    assert_eq!(retried, vec![PathBuf::from("/tmp/second.txt")]);
+    assert_eq!(cursor, Some(2));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_pasteboard_reads_file_and_directory_urls_and_skips_own_marker_and_legacy_promise() {
+    use nndesk_infrastructure::platform::mac_pasteboard_promise::{
+        macos_pasteboard_test_set_file_urls, read_mac_pasteboard_file_urls,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).expect("create folder");
+    let file = dir.path().join("note.txt");
+    fs::write(&file, b"clipboard-file").expect("write file");
+
+    macos_pasteboard_test_set_file_urls(&[folder.clone(), file.clone()], false, false)
+        .expect("write folder and file URLs");
+    let read = read_mac_pasteboard_file_urls().expect("read file URLs");
+    assert_eq!(read.len(), 2);
+    let actual: Vec<PathBuf> = read
+        .iter()
+        .map(|p| fs::canonicalize(p).expect("canonicalize read path"))
+        .collect();
+    let expected: Vec<PathBuf> = [folder.clone(), file.clone()]
+        .iter()
+        .map(|p| fs::canonicalize(p).expect("canonicalize expected path"))
+        .collect();
+    assert_eq!(actual, expected);
+
+    // 含自有来源标记：整个粘贴板条目均跳过，返回空。
+    macos_pasteboard_test_set_file_urls(&[file.clone()], false, true)
+        .expect("write own origin marker");
+    assert!(read_mac_pasteboard_file_urls().expect("read marked").is_empty());
+
+    // 仅提供 NSFilesPromisePboardType 的条目无法物化，跳过该项但不影响同一批真实 URL。
+    macos_pasteboard_test_set_file_urls(&[file.clone()], true, false)
+        .expect("write promise + file URL");
+    let filtered = read_mac_pasteboard_file_urls().expect("read promise batch");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        fs::canonicalize(&filtered[0]).expect("canonicalize filtered path"),
+        fs::canonicalize(&file).expect("canonicalize expected file")
+    );
+
+    macos_pasteboard_test_set_file_urls(&[], false, false).expect("clear test pasteboard");
 }
 
 #[test]

@@ -205,7 +205,7 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
         system_clipboard_privacy_marked()
     }
 
-    /// 在剪贴板专用线程（已附着活动输入桌面）上读取 `CF_HDROP` 本地文件列表。
+    /// 在剪贴板专用线程（Windows 已附着活动输入桌面）上读取系统文件列表（Windows `CF_HDROP` / macOS `NSPasteboard` 文件 URL）。
     ///
     /// 设计取舍：仅对桌面句柄可能陈旧的失败（如 `OpenClipboard` 失败）尝试重连活动输入桌面后重读一次，
     /// 探针与 OLE/COM 错误直接向上返回，避免同一拍双倍阻塞剪贴板线程。

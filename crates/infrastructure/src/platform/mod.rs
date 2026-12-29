@@ -218,8 +218,9 @@ pub use mac_file_promise_drop::{
 };
 #[cfg(feature = "desktop")]
 pub use mac_pasteboard_promise::{
-    MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_ORIGIN_UTI, MAC_PASTEBOARD_TRANSIENT_UTI,
-    MacPasteboardPromiseManager, MacPasteboardTreeEntry, read_mac_pasteboard_local_files,
+    MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_LEGACY_ORIGIN_TYPE, MAC_PASTEBOARD_ORIGIN_UTI,
+    MAC_PASTEBOARD_TRANSIENT_UTI, MacPasteboardPromiseManager, MacPasteboardTreeEntry,
+    read_mac_pasteboard_file_urls, read_mac_pasteboard_local_files,
 };
 #[cfg(feature = "desktop")]
 pub use mac_power::{

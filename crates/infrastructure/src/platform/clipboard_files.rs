@@ -26,7 +26,7 @@ use crate::{
 };
 
 const FILES_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:files:v1:";
-const MAX_CLIPBOARD_FILES_COUNT: usize = 4096;
+pub(crate) const MAX_CLIPBOARD_FILES_COUNT: usize = 4096;
 
 /// `EnumClipboardFormats` 探测的格式遍历预算上限，防止异常/恶意剪贴板格式表无限遍历或引发卡顿。
 #[doc(hidden)]
@@ -752,16 +752,20 @@ where
     win_hdrop::run_probe_pipe_exchange_for_test(sddl, timeout, launcher)
 }
 
-/// 读取当前宿主系统剪贴板中的本地文件列表；若检测到 `NNDeskVirtualClipboardOrigin` 或自有序号则直接跳过防回环。
+/// 读取当前宿主系统剪贴板中的本地文件列表；若检测到自有来源标记或自有序号则直接跳过防回环。
 pub fn read_system_clipboard_files() -> Result<Vec<PathBuf>, InfraError> {
     if system_clipboard_has_virtual_origin_marker() {
         return Ok(Vec::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::mac_pasteboard_promise::read_mac_pasteboard_file_urls()
     }
     #[cfg(windows)]
     {
         win_hdrop::read_cf_hdrop()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Ok(Vec::new())
     }
